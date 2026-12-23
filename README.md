@@ -18,19 +18,22 @@
 
 | 项目 | 数据 |
 | --- | --- |
-| 主程序 | 单文件 HTML，约 300 KB |
+| 主程序 | 单文件 HTML，302 KB（与本地构建 sha256 一致） |
 | 世界规模 | 1300 × 1300 m，11 × 11 路口网格 |
 | 路人 | 300 名（分区回收续流，单网格 1 draw call） |
-| 载具 | 140 辆（46 停车 + 92 动态车流 + 玩家可用车模 30 款） |
+| 载具 | 140 辆（46 停车 + 92 动态车流 + 可用车模 30 款） |
 | 角色动画 | 118 段骨骼动画 · 19 个可换装部件 |
 | 画质 | ACES 电影化调色 · 泛光 · 色散 · 暗角 · 胶片颗粒 |
 | 玩法 | 剧情主线 / 竞速 / 警匪星级追逃 / 三人六局竞技场 |
 
 ## 在线试玩
 
-1. 打开仓库 **Settings → Pages**，Source 选 `Deploy from a branch`，分支 `main`、目录 `/ (root)`。
+方式一，开 GitHub Pages（两步）：
+
+1. 仓库 **Settings → Pages**，Source 选 `Deploy from a branch`，分支 `main`、目录 `/ (root)`。
 2. 保存后访问 `https://xgbuhuixiaxue.github.io/starport-street/game/`。
-3. 或者本地起一个静态服务器（**必须用 http，不能直接双击 html**，ES Module 有 CORS 限制）：
+
+方式二，本地跑（**必须用 http，不能直接双击 html**，ES Module 有 CORS 限制）：
 
 ```bash
 cd game
@@ -39,7 +42,25 @@ python3 -m http.server 8080
 ```
 
 > 需要联网：three.js 与全部模型走 jsDelivr CDN（已做三源回退：fastly → gcore → raw）。
-> 想要完全离线的版本，用 Release 里的 Windows 桌面版，资源已内嵌。
+> 想要完全离线，用 Release 里的 Windows 桌面版，资源已内嵌。
+
+## 实机截图
+
+新手引导 + 街景（首次进入自动弹出 13 步交互式教学，顶部是 GPS 导航条）：
+
+![新手引导与街景](assets/screenshots/01-tutorial.png)
+
+300 名路人与动态车流同屏：
+
+![街景人潮](assets/screenshots/02-crowd.png)
+
+全域地图导航（左键设点，路网 BFS 自动规划，路线会同步到小地图与 3D 世界信标）：
+
+![GPS 地图导航](assets/screenshots/03-gps-map.png)
+
+内置修改器（`F4`）：10 个开关 + 14 个快捷按钮：
+
+![修改器](assets/screenshots/04-trainer.png)
 
 ## 特性
 
@@ -73,13 +94,13 @@ python3 -m http.server 8080
 ```
 starport-street/
 ├── game/
-│   └── index.html          # 游戏本体（单文件，CDN 依赖）
+│   └── index.html          # 游戏本体（单文件，302 KB，CDN 依赖）
 ├── desktop/
 │   ├── app/
 │   │   ├── main.js         # Electron 主进程（单实例锁 / F11 全屏 / 外链拦截）
 │   │   ├── preload.js      # 只暴露 STARPORT_DESKTOP 标识，零 Node 权限
 │   │   ├── package.json
-│   │   └── index.html      # 由工作流从 game/index.html 同步
+│   │   └── index.html      # 与 game/index.html 同构
 │   └── README.md           # 桌面版打包说明
 ├── assets/
 │   ├── poster.png
@@ -87,12 +108,12 @@ starport-street/
 │   └── screenshots/        # 实机截图
 ├── docs/
 │   └── 操作说明.md
-└── .github/workflows/import-assets.yml
+└── LICENSE
 ```
 
 ## Windows 桌面版
 
-去 **Releases → v1.0.0** 下载 `星港风云_V1.0_桌面版_win64.zip`（约 148 MB），解压后双击 `星港风云.exe`，免安装、断网可玩。
+去 **Releases → v1.0.0** 下载 `desktop-build.zip`（155,301,590 字节，约 148 MB），解压后双击 `星港风云.exe`，免安装、断网可玩。
 
 首次运行若弹出 SmartScreen「已保护你的电脑」：点 **更多信息 → 仍要运行**（个人项目未购买代码签名证书，非病毒）。
 
