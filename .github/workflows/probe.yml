@@ -1,0 +1,30 @@
+name: probe
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe
+        run: |
+          echo "date $(date -u)" > probe.log
+          echo "dns $(getent hosts aka.doubaocdn.com || echo fail)" >> probe.log
+          curl -sS -o /tmp/a -w 'code=%{http_code} size=%{size_download} time=%{time_total}\n' --max-time 45 https://aka.doubaocdn.com/s/EVZ7GB7SOW >> probe.log 2>&1 || echo "curl exit $?" >> probe.log
+          curl -sS -o /tmp/b -w 'code=%{http_code} size=%{size_download} time=%{time_total}\n' --max-time 45 https://4mngsbfpb14sd.doubao.link/app/app_17mfgpaffa6 >> probe.log 2>&1 || echo "curl2 exit $?" >> probe.log
+          curl -sS -o /dev/null -w 'github=%{http_code}\n' --max-time 20 https://raw.githubusercontent.com/github/gitignore/main/GitHub.gitignore >> probe.log 2>&1 || true
+          cat probe.log
+      - name: Commit
+        run: |
+          git config user.name "starport-bot"
+          git config user.email "starport-bot@users.noreply.github.com"
+          git add probe.log
+          git commit -m "chore: probe [skip ci]" || true
+          git push
