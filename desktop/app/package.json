@@ -1,0 +1,9 @@
+{
+  "name": "starport-street",
+  "productName": "星港风云",
+  "version": "1.0.0",
+  "description": "南洋暗影：星港风云 V1.0 桌面版",
+  "main": "main.js",
+  "author": "Starport Demo",
+  "license": "MIT"
+}
