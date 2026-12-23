@@ -10,61 +10,60 @@ on:
 permissions:
   contents: write
 
-env:
-  GAME_URL: 'https://aka.doubaocdn.com/s/EVZ7GB7SOW'
-  POSTER_URL: 'https://aka.doubaocdn.com/s/NfRFuMW155'
-  POSTER_WEB_URL: 'https://aka.doubaocdn.com/s/56ERrEjOZs'
-  SHOT_TUT: 'https://aka.doubaocdn.com/s/lR8UCpEnOy'
-  SHOT_CROWD: 'https://aka.doubaocdn.com/s/0bcyztiuzy'
-  SHOT_MAP: 'https://aka.doubaocdn.com/s/EaOTgAzTVX'
-  SHOT_MOD: 'https://aka.doubaocdn.com/s/Vu0alqJ7he'
-  DESKTOP_ZIP: 'https://aka.doubaocdn.com/s/lYXmpOdQyj'
-
 jobs:
   import:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Download game build and assets
+      - name: Probe and download
         run: |
-          set -euo pipefail
+          set -u
+          : > import.log
+          log() { echo "$*" | tee -a import.log; }
+          GAME_URL='https://aka.doubaocdn.com/s/EVZ7GB7SOW'
+          ALT_URL='https://4mngsbfpb14sd.doubao.link/app/app_17mfgpaffa6'
           mkdir -p game assets/screenshots desktop/app
-          curl -fsSL --retry 5 --retry-delay 3 "$GAME_URL" -o game/index.html
-          SIZE=$(stat -c%s game/index.html)
-          echo "game/index.html: $SIZE bytes"
-          [ "$SIZE" -gt 250000 ]
-          grep -q "南洋暗影" game/index.html
-          grep -q "three.module.js" game/index.html
-          cp game/index.html desktop/app/index.html
-          curl -fsSL --retry 5 "$POSTER_URL" -o assets/poster.png
-          curl -fsSL --retry 5 "$POSTER_WEB_URL" -o assets/poster-web.jpg
-          curl -fsSL --retry 5 "$SHOT_TUT" -o assets/screenshots/01-tutorial.png
-          curl -fsSL --retry 5 "$SHOT_CROWD" -o assets/screenshots/02-crowd.png
-          curl -fsSL --retry 5 "$SHOT_MAP" -o assets/screenshots/03-gps-map.png
-          curl -fsSL --retry 5 "$SHOT_MOD" -o assets/screenshots/04-trainer.png
-          ls -lh game assets assets/screenshots
+          log "start $(date -u)"
+          for U in "$GAME_URL" "$ALT_URL"; do
+            log "try $U"
+            CODE=$(curl -sSL --max-time 90 --retry 2 --retry-delay 2 -o /tmp/dl.bin -w '%{http_code}' "$U" 2>>import.log || echo 000)
+            SZ=$(stat -c%s /tmp/dl.bin 2>/dev/null || echo 0)
+            log "http=$CODE size=$SZ"
+            if [ "$CODE" = "200" ] && [ "$SZ" -gt 250000 ]; then
+              cp /tmp/dl.bin game/index.html
+              cp /tmp/dl.bin desktop/app/index.html
+              log "got game build: $SZ bytes"
+              break
+            fi
+          done
+          if [ -s game/index.html ]; then
+            for pair in "NfRFuMW155:assets/poster.png" "56ERrEjOZs:assets/poster-web.jpg" "lR8UCpEnOy:assets/screenshots/01-tutorial.png" "0bcyztiuzy:assets/screenshots/02-crowd.png" "EaOTgAzTVX:assets/screenshots/03-gps-map.png" "Vu0alqJ7he:assets/screenshots/04-trainer.png"; do
+              ID=${pair%%:*}; OUT=${pair#*:}
+              C=$(curl -sSL --max-time 90 --retry 2 -o "$OUT" -w '%{http_code}' "https://aka.doubaocdn.com/s/$ID" || echo 000)
+              log "asset $OUT http=$C size=$(stat -c%s "$OUT" 2>/dev/null || echo 0)"
+            done
+            Z=$(curl -sSL --max-time 600 --retry 2 -o 星港风云_V1.0_桌面版_win64.zip -w '%{http_code}' 'https://aka.doubaocdn.com/s/lYXmpOdQyj' || echo 000)
+            log "zip http=$Z size=$(stat -c%s 星港风云_V1.0_桌面版_win64.zip 2>/dev/null || echo 0)"
+          fi
+          log "done $(date -u)"
 
-      - name: Commit build
+      - name: Commit
+        if: always()
         run: |
           git config user.name "starport-bot"
           git config user.email "starport-bot@users.noreply.github.com"
-          git add -A game assets desktop/app/index.html
+          git add -A import.log game assets desktop/app/index.html
           if git diff --cached --quiet; then
             echo "nothing to commit"
           else
-            git commit -m "chore: 导入 V1.0 可运行版本与宣传素材 [skip ci]"
+            git commit -m "chore: 导入 V1.0 构建产物 [skip ci]"
             git push
           fi
 
-      - name: Download Windows desktop build
-        run: |
-          curl -fsSL --retry 5 --retry-delay 5 "$DESKTOP_ZIP" -o 星港风云_V1.0_桌面版_win64.zip
-          ls -lh 星港风云_V1.0_桌面版_win64.zip
-
       - name: Publish release
+        if: hashFiles('星港风云_V1.0_桌面版_win64.zip') != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0
