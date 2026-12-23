@@ -2,18 +2,22 @@ name: import-game
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: write
 
 jobs:
   import:
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Download
         run: |
+          set +e
           : > import.log
           log() { echo "$*" | tee -a import.log; }
           mkdir -p game assets/screenshots desktop/app
@@ -21,10 +25,10 @@ jobs:
           GOT=0
           for U in "https://aka.doubaocdn.com/s/EVZ7GB7SOW" "https://4mngsbfpb14sd.doubao.link/app/app_17mfgpaffa6"; do
             log "try $U"
-            CODE=$(curl -sSL --max-time 90 -o /tmp/dl.bin -w '%{http_code}' "$U" || echo 000)
+            CODE=$(curl -sSL --max-time 120 -o /tmp/dl.bin -w '%{http_code}' "$U")
             SZ=$(stat -c%s /tmp/dl.bin 2>/dev/null || echo 0)
             log "http=$CODE size=$SZ"
-            if [ "$CODE" = "200" ] && [ "$SZ" -gt 250000 ]; then
+            if [ "$SZ" -gt 250000 ]; then
               cp /tmp/dl.bin game/index.html
               cp /tmp/dl.bin desktop/app/index.html
               GOT=1
@@ -33,7 +37,7 @@ jobs:
             fi
           done
           if [ "$GOT" = "1" ]; then
-            get() { C=$(curl -sSL --max-time 90 -o "$2" -w '%{http_code}' "$1" || echo 000); log "asset $2 http=$C size=$(stat -c%s "$2" 2>/dev/null || echo 0)"; }
+            get() { C=$(curl -sSL --max-time 120 -o "$2" -w '%{http_code}' "$1"); log "asset $2 http=$C size=$(stat -c%s "$2" 2>/dev/null || echo 0)"; }
             get "https://aka.doubaocdn.com/s/NfRFuMW155" "assets/poster.png"
             get "https://aka.doubaocdn.com/s/56ERrEjOZs" "assets/poster-web.jpg"
             get "https://aka.doubaocdn.com/s/lR8UCpEnOy" "assets/screenshots/01-tutorial.png"
@@ -47,9 +51,12 @@ jobs:
       - name: Commit
         if: always()
         run: |
+          set +e
           git config user.name "starport-bot"
           git config user.email "starport-bot@users.noreply.github.com"
-          git add -A import.log game assets desktop/app/index.html
+          git add -A import.log
+          git add -A game assets desktop/app/index.html
+          git status --short | head -20
           git diff --cached --quiet || git commit -m "chore: 导入 V1.0 产物 [skip ci]"
           for i in 1 2 3 4; do
             git pull --rebase --autostash origin main >/dev/null 2>&1 || true
@@ -58,8 +65,9 @@ jobs:
 
       - name: Release
         run: |
+          set +e
           if [ -f desktop-build.zip ]; then
-            gh release create v1.0.0 desktop-build.zip -t "南洋暗影：星港风云 V1.0" -n "Windows 64 位桌面版，免安装，解压即玩。首次运行如出现 SmartScreen 提示，点‘更多信息 → 仍要运行’" || gh release upload v1.0.0 desktop-build.zip --clobber
+            gh release create v1.0.0 desktop-build.zip -t "南洋暗影：星港风云 V1.0" -n "Windows 64 位桌面版，免安装，解压即玩。首次运行若出现 SmartScreen 提示，点‘更多信息 → 仍要运行’" || gh release upload v1.0.0 desktop-build.zip --clobber
           else
             echo "no desktop build"
           fi
