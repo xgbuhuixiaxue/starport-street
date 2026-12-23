@@ -1,12 +1,11 @@
-start Wed Dec 23 16:32:18 UTC 2026
-try https://aka.doubaocdn.com/s/EVZ7GB7SOW
-http=200 size=302358
-got game build 302358 bytes
+start Wed Dec 23 16:39:11 UTC 2026
+try https://aka.doubaocdn.com/s/EVZ7GB7SOW http=200 size=302358
+sha256 2064c373e50b9494c6a03d25936df349cadb5a981886c6a65b75d38836b20a99 expected 2064c373e50b9494c6a03d25936df349cadb5a981886c6a65b75d38836b20a99
 asset assets/poster.png http=200 size=3920370
 asset assets/poster-web.jpg http=200 size=339158
 asset assets/screenshots/01-tutorial.png http=200 size=1188458
-asset assets/screenshots/02-crowd.png http=302 size=0
+asset assets/screenshots/02-crowd.png http=200 size=1163488
 asset assets/screenshots/03-gps-map.png http=200 size=150456
 asset assets/screenshots/04-trainer.png http=200 size=262964
-asset desktop-build.zip http=200 size=131594441
-done Wed Dec 23 16:36:36 UTC 2026
+done Wed Dec 23 16:39:25 UTC 2026
+zip size 155301590 expected 155301590
