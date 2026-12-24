@@ -764,8 +764,14 @@ try{
   return;
 }
 renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.6));
-const FX={on:true,strength:0.52,threshold:0.80};
-let rtBase=null,rtA=null,rtB=null,fxBW=1,fxBH=1;
+/* ================= V2.0 渲染管线：HDR + PCF 软阴影 + 深度 SSAO + 5 级 mip 泛光 + 锐化合成 ================= */
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+const Q_WEBGL2=!!(renderer.capabilities&&renderer.capabilities.isWebGL2);
+const Q_HDR=Q_WEBGL2&&!!(renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float'));
+const FX={on:true,strength:0.52,threshold:0.80,ssao:true,aoStr:0.60,levels:5,sharp:0.32};
+let rtBase=null,rtA=null,rtB=null,rtAO=null,rtAOb=null,fxBW=1,fxBH=1,fxAOW=1,fxAOH=1,DEPTH_TEX=null;
+const fxDown=[],fxUp=[];
 const fxScene=new THREE.Scene();
 const fxCam=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
 const fxQuad=new THREE.Mesh(new THREE.PlaneGeometry(2,2));
@@ -773,52 +779,126 @@ fxQuad.frustumCulled=false;
 fxScene.add(fxQuad);
 const FX_VERT=`varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position.xy,0.0,1.0); }`;
 const fxMatBright=new THREE.ShaderMaterial({
-  uniforms:{tDiffuse:{value:null},threshold:{value:0.85},knee:{value:0.22}},
+  uniforms:{tDiffuse:{value:null},threshold:{value:0.85},knee:{value:0.25}},
   vertexShader:FX_VERT,
   fragmentShader:`varying vec2 vUv; uniform sampler2D tDiffuse; uniform float threshold; uniform float knee;
     void main(){
       vec3 c=texture2D(tDiffuse,vUv).rgb;
-      float l=dot(c,vec3(0.299,0.587,0.114));
+      c=min(c,vec3(8.0));                                 // 抑制萤火虫
+      float l=max(c.r,max(c.g,c.b));
       float k=smoothstep(threshold,threshold+knee,l);
       gl_FragColor=vec4(c*k,1.0);
     }`,
   depthTest:false, depthWrite:false
 });
-const fxMatBlur=new THREE.ShaderMaterial({
-  uniforms:{tDiffuse:{value:null},dir:{value:new THREE.Vector2(1,0)}},
+const fxMatDown=new THREE.ShaderMaterial({
+  uniforms:{tDiffuse:{value:null},texel:{value:new THREE.Vector2()}},
   vertexShader:FX_VERT,
-  fragmentShader:`varying vec2 vUv; uniform sampler2D tDiffuse; uniform vec2 dir;
+  fragmentShader:`varying vec2 vUv; uniform sampler2D tDiffuse; uniform vec2 texel;
     void main(){
-      vec3 s=texture2D(tDiffuse,vUv).rgb*0.227;
-      s+=texture2D(tDiffuse,vUv+dir*1.3846).rgb*0.316;
-      s+=texture2D(tDiffuse,vUv-dir*1.3846).rgb*0.316;
-      s+=texture2D(tDiffuse,vUv+dir*3.2308).rgb*0.07;
-      s+=texture2D(tDiffuse,vUv-dir*3.2308).rgb*0.07;
-      gl_FragColor=vec4(s,1.0);
+      vec2 t=texel;
+      vec3 e=texture2D(tDiffuse,vUv).rgb*0.25;
+      e+=(texture2D(tDiffuse,vUv+t*vec2(-1.0,-1.0)).rgb+texture2D(tDiffuse,vUv+t*vec2(1.0,-1.0)).rgb+texture2D(tDiffuse,vUv+t*vec2(-1.0,1.0)).rgb+texture2D(tDiffuse,vUv+t*vec2(1.0,1.0)).rgb)*0.125;
+      e+=(texture2D(tDiffuse,vUv+t*vec2(2.0,0.0)).rgb+texture2D(tDiffuse,vUv-t*vec2(2.0,0.0)).rgb+texture2D(tDiffuse,vUv+t*vec2(0.0,2.0)).rgb+texture2D(tDiffuse,vUv-t*vec2(0.0,2.0)).rgb)*0.0625;
+      gl_FragColor=vec4(e,1.0);
     }`,
   depthTest:false, depthWrite:false
 });
-/* V0.9 电影化合成：ACES Filmic 色调映射 + 青影暖高光分离调色 + 边缘色散 + 暗角 + 胶片颗粒 */
-const fxMatComp=new THREE.ShaderMaterial({
-  uniforms:{tBase:{value:null},tBloom:{value:null},strength:{value:0.52},exposure:{value:1.42},time:{value:0},
-            vig:{value:0.42},sat:{value:1.10},grain:{value:0.028}},
+const fxMatUp=new THREE.ShaderMaterial({
+  uniforms:{tLow:{value:null},tHigh:{value:null},texel:{value:new THREE.Vector2()},wLow:{value:1.0}},
   vertexShader:FX_VERT,
-  fragmentShader:`varying vec2 vUv; uniform sampler2D tBase; uniform sampler2D tBloom; uniform float strength; uniform float exposure;
-    uniform float time; uniform float vig; uniform float sat; uniform float grain;
+  fragmentShader:`varying vec2 vUv; uniform sampler2D tLow; uniform sampler2D tHigh; uniform vec2 texel; uniform float wLow;
+    void main(){
+      vec2 t=texel;
+      vec3 s=texture2D(tLow,vUv).rgb*4.0;
+      s+=texture2D(tLow,vUv+t*vec2(1.0,0.0)).rgb*2.0; s+=texture2D(tLow,vUv-t*vec2(1.0,0.0)).rgb*2.0;
+      s+=texture2D(tLow,vUv+t*vec2(0.0,1.0)).rgb*2.0; s+=texture2D(tLow,vUv-t*vec2(0.0,1.0)).rgb*2.0;
+      s+=texture2D(tLow,vUv+t*vec2(1.0,1.0)).rgb; s+=texture2D(tLow,vUv+t*vec2(-1.0,1.0)).rgb;
+      s+=texture2D(tLow,vUv+t*vec2(1.0,-1.0)).rgb; s+=texture2D(tLow,vUv-t*vec2(1.0,1.0)).rgb;
+      gl_FragColor=vec4(texture2D(tHigh,vUv).rgb+(s/16.0)*wLow,1.0);
+    }`,
+  depthTest:false, depthWrite:false
+});
+/* SSAO：只用深度重建视空间位置 + 12 点半球核（逐像素旋转噪声）→ 乘到基础色上 */
+const AO_K=[
+  [0.30,0.10,0.42],[0.62,0.35,0.30],[0.18,0.66,0.52],[0.80,-0.22,0.36],[0.42,-0.62,0.48],[0.92,0.28,0.22],
+  [-0.34,0.42,0.40],[-0.66,-0.18,0.34],[-0.22,-0.58,0.50],[0.10,0.92,0.26],[-0.50,0.60,0.30],[0.58,-0.80,0.20]
+];
+const fxMatAO=new THREE.ShaderMaterial({
+  uniforms:{tDepth:{value:null},uNear:{value:0.15},uFar:{value:1800},uTan:{value:new THREE.Vector2()},uRad:{value:0.85},
+            uKernel:{value:AO_K.map(k=>new THREE.Vector3(k[0],k[1],k[2]).normalize().multiplyScalar(0.35+Math.random()*0.65))}},
+  vertexShader:FX_VERT,
+  fragmentShader:`varying vec2 vUv; uniform sampler2D tDepth; uniform float uNear; uniform float uFar; uniform vec2 uTan; uniform float uRad; uniform vec3 uKernel[12];
+    float lin(float d){ float z=d*2.0-1.0; return (2.0*uNear*uFar)/(uFar+uNear-z*(uFar-uNear)); }
+    float hash(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+    void main(){
+      float raw=texture2D(tDepth,vUv).x;
+      if(raw>=0.99999){ gl_FragColor=vec4(1.0); return; }
+      float z=lin(raw);
+      vec2 ndc=vUv*2.0-1.0;
+      vec3 p=vec3(ndc.x*z*uTan.x, ndc.y*z*uTan.y, z);
+      float ang=hash(floor(vUv*vec2(640.0,360.0)))*6.2831853;
+      float ca=cos(ang), sa=sin(ang);
+      float rad=uRad*clamp(z*0.075,0.30,2.6);
+      float occ=0.0;
+      float bias=0.02+z*0.0035;
+      for(int i=0;i<12;i++){
+        vec3 k=uKernel[i];
+        vec3 kk=vec3(k.x*ca-k.y*sa, k.x*sa+k.y*ca, k.z);
+        vec3 sp=p+kk*rad;
+        if(sp.z<0.08) continue;
+        vec2 suv=vec2(sp.x/(sp.z*uTan.x), sp.y/(sp.z*uTan.y))*0.5+0.5;
+        if(suv.x<0.002||suv.x>0.998||suv.y<0.002||suv.y>0.998) continue;
+        float sd=lin(texture2D(tDepth,suv).x);
+        float rc=smoothstep(0.0,1.0,rad/(abs(sd-z)+0.002));
+        occ+=step(bias, sp.z-sd)*rc;
+      }
+      float ao=1.0-clamp(occ/12.0*1.9,0.0,1.0);
+      gl_FragColor=vec4(ao,ao,ao,1.0);
+    }`,
+  depthTest:false, depthWrite:false
+});
+const fxMatAOB=new THREE.ShaderMaterial({
+  uniforms:{tAO:{value:null},texel:{value:new THREE.Vector2()}},
+  vertexShader:FX_VERT,
+  fragmentShader:`varying vec2 vUv; uniform sampler2D tAO; uniform vec2 texel;
+    void main(){
+      float s=0.0;
+      for(int x=-1;x<=1;x++) for(int y=-1;y<=1;y++) s+=texture2D(tAO,vUv+vec2(float(x),float(y))*texel).r;
+      s/=9.0; s=s*s*(3.0-2.0*s)*0.35+s*0.65;
+      gl_FragColor=vec4(s,s,s,1.0);
+    }`,
+  depthTest:false, depthWrite:false
+});
+/* V0.9 电影化合成：ACES Filmic 色调映射 + 青影暖高光分离调色 + 边缘色散 + 暗角 + 胶片颗粒
+   V2.0：叠加 SSAO 环境光遮蔽 + 反锐化掩模（unsharp mask）+ 色散随径向增强 */
+const fxMatComp=new THREE.ShaderMaterial({
+  uniforms:{tBase:{value:null},tBloom:{value:null},tAO:{value:null},strength:{value:0.38},exposure:{value:1.30},time:{value:0},
+            vig:{value:0.36},sat:{value:1.07},grain:{value:0.026},aoStr:{value:0.60},sharp:{value:0.34},uPx:{value:new THREE.Vector2()}},
+  vertexShader:FX_VERT,
+  fragmentShader:`varying vec2 vUv; uniform sampler2D tBase; uniform sampler2D tBloom; uniform sampler2D tAO; uniform float strength; uniform float exposure;
+    uniform float time; uniform float vig; uniform float sat; uniform float grain; uniform float aoStr; uniform float sharp; uniform vec2 uPx;
     vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }
     float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
     void main(){
       vec2 d=vUv-0.5; float r2=dot(d,d);
-      float ca=0.0018*r2;                               // 边缘色散（中心 0）
+      float ca=(0.0012+0.0026*r2)*r2*4.0;               // 边缘色散（中心几乎为 0，越靠边越明显）
       vec3 base;
       base.r=texture2D(tBase,vUv+d*ca).r;
       base.g=texture2D(tBase,vUv).g;
       base.b=texture2D(tBase,vUv-d*ca).b;
-      vec3 bl=texture2D(tBloom,vUv+d*ca*3.0).rgb;
+      // 反锐化掩模：4 邻域均值 → 细节增强
+      vec3 nb=(texture2D(tBase,vUv+vec2(uPx.x,0.0)).rgb+texture2D(tBase,vUv-vec2(uPx.x,0.0)).rgb+
+               texture2D(tBase,vUv+vec2(0.0,uPx.y)).rgb+texture2D(tBase,vUv-vec2(0.0,uPx.y)).rgb)*0.25;
+      base=max(base+(base-nb)*sharp,vec3(0.0));
+      // 环境光遮蔽（SSAO）
+      float ao=texture2D(tAO,vUv).r;
+      base*=mix(1.0,ao,aoStr);
+      vec3 bl=min(texture2D(tBloom,vUv+d*ca*3.0).rgb,vec3(6.0));
       vec3 c=(base+bl*strength)*exposure;
       c=aces(c);                                        // HDR → 电影色调
       float l=dot(c,vec3(0.2126,0.7152,0.0722));
-      vec3 sh=vec3(0.90,1.03,1.14), hi=vec3(1.08,1.00,0.93);
+      vec3 sh=vec3(0.92,1.025,1.11), hi=vec3(1.07,1.00,0.94);
       c*=mix(sh,hi,smoothstep(0.06,0.70,l));            // 暗部青蓝 / 亮部暖金
       c=mix(vec3(l),c,sat);                             // 饱和度
       c=pow(max(c,0.0),vec3(0.4545));                   // 伽马
@@ -830,19 +910,43 @@ const fxMatComp=new THREE.ShaderMaterial({
     }`,
   depthTest:false, depthWrite:false
 });
-function setupFX(){
+const rtWhiteTex=(()=>{ const t=new THREE.DataTexture(new Uint8Array([255,255,255,255]),1,1); t.needsUpdate=true; return t; })();
+let SKY_MAT=null;   // 天空着色器材质（由 2.5b 赋值，合成前推进时间）
+function setupFX(q){
+  const quality=(q==null?2:q);
   const dpr=renderer.getPixelRatio();
   const w=Math.max(2,Math.floor(window.innerWidth*dpr));
   const h=Math.max(2,Math.floor(window.innerHeight*dpr));
-  [rtBase,rtA,rtB].forEach(rt=>{ if(rt) rt.dispose(); });
-  const opt={minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:true,stencilBuffer:false};
+  [rtBase,rtA,rtB,rtAO,rtAOb].forEach(rt=>{ if(rt) rt.dispose(); });
+  fxDown.forEach(rt=>rt.dispose()); fxDown.length=0;
+  fxUp.forEach(rt=>rt.dispose()); fxUp.length=0;
+  const hdr=(FX.on&&Q_HDR)?THREE.HalfFloatType:THREE.UnsignedByteType;
+  let dt=null;
+  if(FX.on&&Q_WEBGL2&&quality>=2&&typeof FX.ssao==='boolean'&&FX.ssao){
+    dt=new THREE.DepthTexture(w,h); dt.type=THREE.UnsignedIntType;
+    dt.minFilter=THREE.NearestFilter; dt.magFilter=THREE.NearestFilter;
+  }
+  const opt={minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:true,stencilBuffer:false,type:hdr};
+  if(dt) opt.depthTexture=dt;
   rtBase=new THREE.WebGLRenderTarget(w,h,opt);
-  fxBW=Math.max(2,Math.floor(w/4)); fxBH=Math.max(2,Math.floor(h/4));
-  const bopt={minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:false,stencilBuffer:false};
-  rtA=new THREE.WebGLRenderTarget(fxBW,fxBH,bopt);
-  rtB=new THREE.WebGLRenderTarget(fxBW,fxBH,bopt);
+  DEPTH_TEX=dt;
+  const lv=FX.levels;
+  fxBW=Math.max(2,Math.floor(w/2)); fxBH=Math.max(2,Math.floor(h/2));
+  const bopt={minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:false,stencilBuffer:false,type:hdr};
+  let cw=fxBW, ch=fxBH;
+  for(let i=0;i<lv;i++){
+    fxDown.push(new THREE.WebGLRenderTarget(Math.max(2,cw),Math.max(2,ch),bopt));
+    if(i<lv-1) fxUp.push(new THREE.WebGLRenderTarget(Math.max(2,cw),Math.max(2,ch),bopt));
+    cw=Math.max(2,Math.floor(cw/2)); ch=Math.max(2,Math.floor(ch/2));
+  }
+  rtA=fxDown[0];
+  fxAOW=Math.max(2,Math.floor(w/2)); fxAOH=Math.max(2,Math.floor(h/2));
+  const aopt={minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,depthBuffer:false,stencilBuffer:false};
+  if(dt){ rtAO=new THREE.WebGLRenderTarget(fxAOW,fxAOH,aopt); rtAOb=new THREE.WebGLRenderTarget(fxAOW,fxAOH,aopt); }
 }
 function renderFrame(){
+  const tNow=performance.now()*0.001;
+  if(SKY_MAT&&SKY_MAT.uniforms&&SKY_MAT.uniforms.uTime) SKY_MAT.uniforms.uTime.value=tNow;
   if(!FX.on||!rtBase){
     renderer.setRenderTarget(null);
     renderer.render(scene,camera);
@@ -851,39 +955,56 @@ function renderFrame(){
   renderer.setRenderTarget(rtBase);
   renderer.clear();
   renderer.render(scene,camera);
-
+  const lv=fxDown.length;
+  // 1) 亮度提取 → 1/2 分辨率泛光起点
   fxQuad.material=fxMatBright;
   fxMatBright.uniforms.tDiffuse.value=rtBase.texture;
   fxMatBright.uniforms.threshold.value=FX.threshold;
-  renderer.setRenderTarget(rtA);
-  renderer.render(fxScene,fxCam);
-
-  fxQuad.material=fxMatBlur;
-  fxMatBlur.uniforms.tDiffuse.value=rtA.texture;
-  fxMatBlur.uniforms.dir.value.set(1/fxBW,0);
-  renderer.setRenderTarget(rtB);
-  renderer.render(fxScene,fxCam);
-
-  fxMatBlur.uniforms.tDiffuse.value=rtB.texture;
-  fxMatBlur.uniforms.dir.value.set(0,1/fxBH);
-  renderer.setRenderTarget(rtA);
-  renderer.render(fxScene,fxCam);
-
-  // V0.9：第二轮宽半径模糊（2.2×）→ 柔和的大范围霓虹光晕
-  fxMatBlur.uniforms.tDiffuse.value=rtA.texture;
-  fxMatBlur.uniforms.dir.value.set(2.2/fxBW,0);
-  renderer.setRenderTarget(rtB);
-  renderer.render(fxScene,fxCam);
-  fxMatBlur.uniforms.tDiffuse.value=rtB.texture;
-  fxMatBlur.uniforms.dir.value.set(0,2.2/fxBH);
-  renderer.setRenderTarget(rtA);
-  renderer.render(fxScene,fxCam);
-
+  renderer.setRenderTarget(fxDown[0]); renderer.render(fxScene,fxCam);
+  // 2) 逐级降采样（1/2 → 1/32）
+  for(let i=1;i<lv;i++){
+    const src=fxDown[i-1], dst=fxDown[i];
+    fxQuad.material=fxMatDown;
+    fxMatDown.uniforms.tDiffuse.value=src.texture;
+    fxMatDown.uniforms.texel.value.set(1/src.width,1/src.height);
+    renderer.setRenderTarget(dst); renderer.render(fxScene,fxCam);
+  }
+  // 3) 逐级 tent 上采样并叠加回上一级（1/32 → 1/2）
+  let low=fxDown[lv-1];
+  for(let i=lv-2;i>=0;i--){
+    const up=fxUp[i];
+    fxQuad.material=fxMatUp;
+    fxMatUp.uniforms.tLow.value=low.texture;
+    fxMatUp.uniforms.tHigh.value=fxDown[i].texture;
+    fxMatUp.uniforms.texel.value.set(1/low.width,1/low.height);
+    fxMatUp.uniforms.wLow.value=0.58;
+    renderer.setRenderTarget(up); renderer.render(fxScene,fxCam);
+    low=up;
+  }
+  // 4) SSAO（仅高质量档）
+  let aoTex=null;
+  if(FX.ssao&&rtAO&&DEPTH_TEX){
+    fxQuad.material=fxMatAO;
+    fxMatAO.uniforms.tDepth.value=DEPTH_TEX;
+    fxMatAO.uniforms.uTan.value.set(Math.tan(camera.fov*Math.PI/360)*camera.aspect,Math.tan(camera.fov*Math.PI/360));
+    fxMatAO.uniforms.uNear.value=camera.near; fxMatAO.uniforms.uFar.value=camera.far;
+    renderer.setRenderTarget(rtAO); renderer.render(fxScene,fxCam);
+    fxQuad.material=fxMatAOB;
+    fxMatAOB.uniforms.tAO.value=rtAO.texture;
+    fxMatAOB.uniforms.texel.value.set(1/rtAO.width,1/rtAO.height);
+    renderer.setRenderTarget(rtAOb); renderer.render(fxScene,fxCam);
+    aoTex=rtAOb.texture;
+  }
+  // 5) 合成到屏幕
   fxQuad.material=fxMatComp;
   fxMatComp.uniforms.tBase.value=rtBase.texture;
-  fxMatComp.uniforms.tBloom.value=rtA.texture;
+  fxMatComp.uniforms.tBloom.value=low.texture;
+  fxMatComp.uniforms.tAO.value=aoTex||rtWhiteTex;
+  fxMatComp.uniforms.aoStr.value=aoTex?FX.aoStr:0.0;
   fxMatComp.uniforms.strength.value=FX.strength;
-  fxMatComp.uniforms.time.value=performance.now()*0.001;
+  fxMatComp.uniforms.sharp.value=FX.sharp;
+  fxMatComp.uniforms.uPx.value.set(1/rtBase.width,1/rtBase.height);
+  fxMatComp.uniforms.time.value=tNow;
   renderer.setRenderTarget(null);
   renderer.render(fxScene,fxCam);
 }
@@ -932,10 +1053,30 @@ window.addEventListener('resize',()=>{
 
 // 灯光：夜间城市
 // V0.9 夜景打光：压一点纯蓝、抬高天空冷白 + 地面暖粉反弹，让角色/车漆的颜色能读出来
-const ambLight=new THREE.AmbientLight(0x56698c,3.05); scene.add(ambLight);
-const hemi=new THREE.HemisphereLight(0x6d93ff,0x2a2233,1.35); scene.add(hemi);
-const moon=new THREE.DirectionalLight(0xcfe0ff,1.05); moon.position.set(-380,520,260); scene.add(moon);
-const fill=new THREE.DirectionalLight(0xff86b8,0.55); fill.position.set(320,180,-360); scene.add(fill);
+/* V2.0 打光（对比度版本）：压低环境底光、拉高月光主光，让角色与车漆有明暗层次并让投影可读 */
+const ambLight=new THREE.AmbientLight(0x6d7385,1.35); scene.add(ambLight);
+const hemi=new THREE.HemisphereLight(0x93a8e6,0x3a3038,0.68); scene.add(hemi);
+const moon=new THREE.DirectionalLight(0xd8e6ff,2.9); moon.position.set(-380,520,260); scene.add(moon);
+const fill=new THREE.DirectionalLight(0xff86b8,0.32); fill.position.set(320,180,-360); scene.add(fill);
+/* V2.0 实时阴影：月光方向主光投影，正交阴影相机 ±62m 跟随玩家（纹素对齐防闪烁） */
+const MOON_DIR=new THREE.Vector3(-380,520,260).normalize();
+moon.castShadow=true;
+moon.shadow.mapSize.set(2048,2048);
+moon.shadow.camera.left=-62; moon.shadow.camera.right=62; moon.shadow.camera.top=62; moon.shadow.camera.bottom=-62;
+moon.shadow.camera.near=20; moon.shadow.camera.far=420;
+moon.shadow.bias=-0.0006; moon.shadow.normalBias=0.42;
+moon.shadow.camera.updateProjectionMatrix();          // 改完正交范围必须重算投影矩阵，否则仍是默认 ±5m
+scene.add(moon.target);
+function updateShadowFollow(){
+  if(!moon.castShadow||typeof player==='undefined'||!player.pos) return;
+  const sc=moon.shadow.camera, ms=moon.shadow.mapSize.x;
+  const texel=(sc.right-sc.left)/ms;
+  const px=Math.round(player.pos.x/texel)*texel, pz=Math.round(player.pos.z/texel)*texel;
+  moon.target.position.set(px,0,pz);
+  moon.position.set(px+MOON_DIR.x*210, MOON_DIR.y*210, pz+MOON_DIR.z*210);
+  moon.target.updateMatrixWorld();
+}
+if(typeof window!=='undefined') window.__updateShadowFollow=updateShadowFollow;
 
 /* ---------------------------- 2. 城市生成 ---------------------------- */
 const HALF=650, BLOCK=130, ROAD=18, GRIDN=10;
@@ -1047,7 +1188,20 @@ function batchInstances(items,mat,sx){
   batchInstances(pillars,new THREE.MeshLambertMaterial({color:0x4a5f80}),false);
   batchInstances(parapet,new THREE.MeshLambertMaterial({color:0x556d92}),false);
   batchInstances(roofGear,new THREE.MeshLambertMaterial({color:0x2c3a4e}),false);
-  batchInstances(shops,new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.62,toneMapped:false}),true);
+  // V2.0：橱窗贴图（窗框 + 三格玻璃 + 暖光渐变）→ 不再是一整块过曝的黄板
+  const shopTex=(()=>{
+    const cv=document.createElement('canvas'); cv.width=128; cv.height=64; const cx=cv.getContext('2d');
+    cx.fillStyle='#090705'; cx.fillRect(0,0,128,64);
+    for(let i=0;i<3;i++){
+      const x0=6+i*41, gd=cx.createLinearGradient(0,9,0,56);
+      gd.addColorStop(0,'#fff3d6'); gd.addColorStop(0.5,'#ffd9a0'); gd.addColorStop(1,'#b9854e');
+      cx.fillStyle=gd; cx.fillRect(x0,9,36,47);
+      cx.fillStyle='rgba(10,8,6,0.5)'; cx.fillRect(x0+16,9,4,47); cx.fillRect(x0,30,36,3);
+    }
+    cx.fillStyle='#0b0906'; cx.fillRect(0,0,128,5); cx.fillRect(0,59,128,5); cx.fillRect(0,0,5,64); cx.fillRect(123,0,5,64);
+    const t=new THREE.CanvasTexture(cv); t.colorSpace=THREE.SRGBColorSpace; return t;
+  })();
+  batchInstances(shops,new THREE.MeshBasicMaterial({color:0xe2d2b4,map:shopTex,transparent:true,opacity:0.88,toneMapped:false}),true);
 }
 
 function makeWindowTexture(){
@@ -1109,15 +1263,16 @@ cityMat.onBeforeCompile=(sh)=>{
     'vec2 _g=_uv/vec2(2.45,3.15);',
     'vec2 _cell=floor(_g);',
     'vec2 _f=fract(_g);',
-    'float _win=step(0.19,_f.x)*step(_f.x,0.80)*step(0.26,_f.y)*step(_f.y,0.82);',
+    'float _win=step(0.215,_f.x)*step(_f.x,0.785)*step(0.28,_f.y)*step(_f.y,0.80);',
+    'float _mull=step(0.022,abs(_f.x-0.5))*step(0.02,abs(_f.y-0.54)); _win*=_mull;',
     '_win*=(1.0-_isRoof);',
     'float _h=fract(sin(dot(_cell,vec2(12.9898,78.233)))*43758.5453);',
     'float _lit=step(0.74,_h);',
     'vec3 _wc=mix(vec3(1.0,0.82,0.55),vec3(0.58,0.88,1.0),step(0.93,_h));',
     '_wc=mix(_wc,vec3(1.0,0.95,0.88),step(0.93,_h));',
     'float _amp=0.55+0.5*fract(_h*7.13);',
-    'totalEmissiveRadiance += _wc*_win*_lit*_amp*1.15;',
-    'totalEmissiveRadiance += vec3(0.10,0.18,0.30)*_win*(1.0-_lit)*0.55;',
+    'totalEmissiveRadiance += _wc*_win*_lit*_amp*0.88;',
+    'totalEmissiveRadiance += vec3(0.09,0.16,0.27)*_win*(1.0-_lit)*0.50;',
     'diffuseColor.rgb *= (1.0-_win*0.52);',
     'diffuseColor.rgb *= mix(0.42,1.0, smoothstep(0.0,0.16,_f.y));',
     'totalEmissiveRadiance += _wc*_win*_lit*0.12*_isRoof;'
@@ -1132,12 +1287,13 @@ cityMesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
   bList.forEach((b,i)=>{
     p.set(b.cx,0,b.cz); s.set(b.w,b.h,b.d);
     m.compose(p,q,s); cityMesh.setMatrixAt(i,m);
-    col.setHex(b.color).offsetHSL(rand(-.02,.02),rand(-.05,.05),rand(-.02,.03));
+    col.setHex(b.color).lerp(new THREE.Color(0x707988),0.28).offsetHSL(rand(-.02,.02),rand(-.05,.05),rand(-.02,.03));
     cityMesh.setColorAt(i,col);
   });
   cityMesh.instanceMatrix.needsUpdate=true;
   if(cityMesh.instanceColor) cityMesh.instanceColor.needsUpdate=true;
 }
+cityMesh.castShadow=true; cityMesh.receiveShadow=true;      // V2.0：楼宇实时投影 + 受影
 scene.add(cityMesh);
 
 // 2.3 建筑顶部霓虹灯带
@@ -1207,9 +1363,29 @@ scene.add(neonMesh);
 // 2.4 道路 + 中线 + 路灯
 const roadGeo=new THREE.BoxGeometry(BLOCK*GRIDN+ROAD,0.08,ROAD);
 const roadMat=new THREE.MeshPhysicalMaterial({
-  color:0x1b2230, roughness:0.34, metalness:0.36, envMapIntensity:1.5,
+  color:0x2b3446, roughness:0.34, metalness:0.36, envMapIntensity:1.5,
   clearcoat:0.9, clearcoatRoughness:0.18
 });
+/* V2.0 湿沥青：世界坐标噪声 → 积水区（粗糙度→0.06 镜面反霓虹）+ 细颗粒沥青质感 */
+roadMat.onBeforeCompile=(sh)=>{
+  sh.vertexShader='varying vec2 vRXZ;\n'+sh.vertexShader;
+  sh.vertexShader=sh.vertexShader.replace('#include <project_vertex>', [
+    'vec4 _rwp=vec4(transformed,1.0);',
+    '#ifdef USE_INSTANCING','  _rwp=instanceMatrix*_rwp;','#endif',
+    '  _rwp=modelMatrix*_rwp; vRXZ=_rwp.xz;',
+    '#include <project_vertex>'].join('\n'));
+  sh.fragmentShader=['varying vec2 vRXZ;',
+    'float _rh2(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }',
+    'float _rn2(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(_rh2(i),_rh2(i+vec2(1.,0.)),f.x),mix(_rh2(i+vec2(0.,1.)),_rh2(i+vec2(1.,1.)),f.x),f.y); }',''].join('\n')+sh.fragmentShader;
+  sh.fragmentShader=sh.fragmentShader.replace('#include <roughnessmap_fragment>', [
+    '#include <roughnessmap_fragment>',
+    'float _p1=_rn2(vRXZ*0.11)*0.62+_rn2(vRXZ*0.37)*0.38;',
+    'float _p2=_rn2(vRXZ*2.3)*0.5+_rn2(vRXZ*7.1)*0.5;',
+    'float _wet=smoothstep(0.50,0.70,_p1);',
+    'roughnessFactor=clamp(mix(0.52+_p2*0.36,0.05,_wet),0.04,1.0);',
+    'diffuseColor.rgb*=mix(0.90+_p2*0.34,0.60,_wet);'
+  ].join('\n'));
+};
 const laneGeo=new THREE.BoxGeometry(BLOCK*GRIDN,0.02,0.26);
 const laneCanvas=document.createElement('canvas'); laneCanvas.width=128; laneCanvas.height=8;
 {
@@ -1237,11 +1413,12 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
     roadStrips.push({x:c,z:0,rot:0},{x:0,z:c,rot:1});
   }
 }
+roadsX.receiveShadow=true; roadsZ.receiveShadow=true;   // V2.0：路面接收阴影
 [roadsX,roadsZ,lanesX,lanesZ].forEach(m=>{m.instanceMatrix.needsUpdate=true;scene.add(m);});
 
 // 2.3a 人行道 / 路缘 / 路灯
 {
-  const walkMat=new THREE.MeshLambertMaterial({color:0x44506a});
+  const walkMat=new THREE.MeshStandardMaterial({color:0x4d5a74,roughness:0.78,metalness:0.08,envMapIntensity:0.6});
   const walkGeo=new THREE.BoxGeometry(BLOCK*GRIDN,0.22,4.4);
   const walks=new THREE.InstancedMesh(walkGeo,walkMat,(GRIDN+1)*4);
   const m=new THREE.Matrix4(),q=new THREE.Quaternion(),e=new THREE.Euler(),sc=new THREE.Vector3(1,1,1),pp=new THREE.Vector3();
@@ -1254,7 +1431,7 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
       pp.set(c+off,0.11,0); q.setFromEuler(e.set(0,Math.PI/2,0)); m.compose(pp,q,sc); walks.setMatrixAt(wi2++,m);
     }
   }
-  walks.instanceMatrix.needsUpdate=true; walks.frustumCulled=false; scene.add(walks);
+  walks.instanceMatrix.needsUpdate=true; walks.frustumCulled=false; walks.receiveShadow=true; scene.add(walks);
 
   // 光晕贴图
   const gc=document.createElement('canvas'); gc.width=gc.height=128;
@@ -1326,6 +1503,7 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
   }
   mesh.count=k;
   mesh.instanceMatrix.needsUpdate=true;
+  mesh.receiveShadow=true;
   scene.add(mesh);
 }
 
@@ -1333,8 +1511,9 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
 {
   const pw=BLOCK-ROAD;
   const pg=new THREE.PlaneGeometry(pw,pw);
-  const pm=new THREE.MeshLambertMaterial({color:0x2b3546});
+  const pm=new THREE.MeshStandardMaterial({color:0x323d52,roughness:0.86,metalness:0.05,envMapIntensity:0.4,map:(()=>{ const cv=document.createElement('canvas'); cv.width=cv.height=128; const cx=cv.getContext('2d'); cx.fillStyle='#8a93a6'; cx.fillRect(0,0,128,128); cx.strokeStyle='#4c5464'; cx.lineWidth=2; for(let i=0;i<=128;i+=32){ cx.beginPath(); cx.moveTo(i,0); cx.lineTo(i,128); cx.stroke(); cx.beginPath(); cx.moveTo(0,i); cx.lineTo(128,i); cx.stroke(); } const t=new THREE.CanvasTexture(cv); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(40/32,40/32); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t; })()});
   const mesh=new THREE.InstancedMesh(pg,pm,GRIDN*GRIDN);
+  mesh.receiveShadow=true;
   const m=new THREE.Matrix4(),q=new THREE.Quaternion(),e=new THREE.Euler(-Math.PI/2,0,0),sc=new THREE.Vector3(1,1,1),p=new THREE.Vector3();
   let k=0;
   for(let gx=0;gx<GRIDN;gx++){
@@ -1347,43 +1526,58 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
   scene.add(mesh);
 }
 
-// 2.5b 天空（V0.9：光污染渐变 + 低空暖晕 + 卷云 + 程序化星野）
+// 2.5b 天空（V2.0：三层星星闪烁 + 银河带 + 双层流云 + 城市光污染方位渐变）
 {
-  const skyGeo=new THREE.SphereGeometry(1500,32,20);
+  const skyGeo=new THREE.SphereGeometry(1500,48,28);
   const skyMat=new THREE.ShaderMaterial({
     side:THREE.BackSide, depthWrite:false, fog:false,
-    vertexShader:'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-    fragmentShader:`varying vec3 vP;
+    uniforms:{uTime:{value:0}},
+    vertexShader:'varying vec3 vP; void main(){ vP=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+    fragmentShader:`varying vec3 vP; uniform float uTime;
       float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+      float hash3(vec3 p){ return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453); }
       float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
         return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
-      float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<4;i++){ v+=a*noise(p); p*=2.03; a*=0.5; } return v; }
+      float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<5;i++){ v+=a*noise(p); p=p*2.03+vec2(17.1,9.2); a*=0.5; } return v; }
+      float stars(vec3 d,float scale,float th,float t){
+        vec3 g=floor(d*scale); vec3 f=fract(d*scale)-0.5;
+        float r=hash3(g);
+        float tw=0.62+0.38*sin(t*(1.5+r*4.0)+r*60.0);
+        float s=step(th,r)*smoothstep(0.34,0.02,length(f));
+        return s*tw;
+      }
       void main(){
         vec3 d=normalize(vP); float h=d.y;
-        vec3 top=vec3(0.006,0.012,0.034);
-        vec3 mid=vec3(0.030,0.052,0.120);
-        vec3 hor=vec3(0.110,0.095,0.230);
+        vec3 top=vec3(0.005,0.010,0.030);
+        vec3 mid=vec3(0.024,0.044,0.105);
+        vec3 hor=vec3(0.105,0.085,0.215);
         vec3 c=mix(mid,top,smoothstep(0.04,0.72,h));
         c=mix(hor,c,smoothstep(-0.04,0.30,h));
-        float glow=exp(-abs(h)*8.5);
-        c+=vec3(0.17,0.055,0.12)*glow*0.55;                 // 低空城市暖粉光晕
-        if(h>-0.02){
-          vec2 uv=d.xz/(h+0.20);
-          float n=fbm(uv*1.25+vec2(3.1,7.7));
-          float cl=smoothstep(0.46,0.86,n)*smoothstep(-0.02,0.30,h);
-          c=mix(c,vec3(0.055,0.070,0.125)+vec3(0.10,0.05,0.10)*glow,cl*0.62);   // 被城市灯光染色的云
-          vec2 sp=vec2(atan(d.z,d.x)*1.0, asin(clamp(d.y,-1.0,1.0))*1.9)*13.0;
-          vec2 ci=floor(sp), cf=fract(sp)-0.5;
-          float rnd=hash(ci);
-          float star=step(0.9945,rnd)*smoothstep(0.42,0.04,length(cf))*(0.55+0.45*sin(rnd*40.0));
-          c+=vec3(0.72,0.82,1.0)*star*smoothstep(0.03,0.30,h)*(1.0-cl*0.8);
+        float glow=exp(-abs(h)*8.0);
+        float az=atan(d.z,d.x);
+        vec3 poll=mix(vec3(0.20,0.07,0.12),vec3(0.22,0.13,0.05),0.5+0.5*sin(az*2.0+0.7));
+        c+=poll*glow*0.55;
+        if(h>-0.03){
+          float band=1.0-smoothstep(0.0,0.34,abs(dot(d,normalize(vec3(0.55,0.42,0.72)))));
+          float mw=fbm(d.xz*2.6+d.y*3.1);
+          c+=vec3(0.10,0.13,0.22)*band*smoothstep(0.35,0.9,mw)*smoothstep(0.02,0.4,h)*0.85;
+          vec2 uv1=d.xz/(h+0.22);
+          float n1=fbm(uv1*1.20+vec2(3.1+uTime*0.008,7.7));
+          float n2=fbm(uv1*2.4+vec2(-uTime*0.016,1.3));
+          float cl=smoothstep(0.44,0.86,n1)*smoothstep(-0.02,0.30,h);
+          c=mix(c,vec3(0.052,0.066,0.120)+vec3(0.10,0.05,0.10)*glow,cl*0.66);
+          c+=vec3(0.05,0.06,0.09)*smoothstep(0.55,0.9,n2)*cl*0.5;
+          float vis=smoothstep(0.03,0.32,h)*(1.0-cl*0.85);
+          float st=stars(d,190.0,0.9965,uTime)*1.15+stars(d,120.0,0.9982,uTime)*1.7+stars(d,260.0,0.9955,uTime)*0.7;
+          c+=mix(vec3(0.72,0.82,1.0),vec3(1.0,0.86,0.72),step(0.5,hash(floor(d.xz*260.0)+7.0)))*st*vis;
         }
         gl_FragColor=vec4(c,1.0);
       }`
   });
   const sky=new THREE.Mesh(skyGeo,skyMat);
-  sky.renderOrder=-1;
+  sky.renderOrder=-1; sky.frustumCulled=false;
   scene.add(sky);
+  SKY_MAT=skyMat;
 }
 
 // 2.5c 月亮
@@ -1647,12 +1841,13 @@ function vehiclesVsPedestrians(){
 }
 
 /* ---------------------------- 4. 模型工厂 ---------------------------- */
-/* ---- 11.15 人物模型库 V0.9：模块化人物（Rig_Medium 23 骨骼 + 118 段动作，CC0） ----
-   来源：github.com/NoLimitNexus/game-models（Kay Lousberg 骨架/动作 CC0）
-   身体 Body.glb + 19 个换装部件（hides 表隐藏被覆盖的皮肤段）→ 运行时按骨骼名重绑 SkinnedMesh */
-const HK_SRC=['https://fastly.jsdelivr.net/gh/NoLimitNexus/game-models@main/library/',
-              'https://gcore.jsdelivr.net/gh/NoLimitNexus/game-models@main/library/',
-              'https://raw.githubusercontent.com/NoLimitNexus/game-models/main/library/'];
+/* ---- V2.0 人物模型库：Quaternius「Ultimate Animated Character Pack」（CC0 1.0，GLB 转制） ----
+   来源：github.com/Yametech12/ghostname-3d-assets → models/*.glb（14 个现代服饰角色）
+   共用同一 23 骨骼骨架 + 17 段动作（Idle/Walk/Run/Jump/Punch/Shoot_OneHanded/Death/PickUp…），
+   运行时按 GLB 材质名（Skin/Shirt/Pants/Belt/Face/Hair…）重设肤色/发色/衣色（原包 baseColor 偏暗） */
+const HK_SRC=['https://fastly.jsdelivr.net/gh/Yametech12/ghostname-3d-assets@main/models/',
+              'https://gcore.jsdelivr.net/gh/Yametech12/ghostname-3d-assets@main/models/',
+              'https://raw.githubusercontent.com/Yametech12/ghostname-3d-assets/main/models/'];
 /* V0.9.1：带超时的多源回退加载（国内优先 jsDelivr，raw 兜底；单源 6.5s 无响应立即换源，绝不无限等待） */
 function srcLoad(loader,srcs,rel,ms){
   return new Promise((res,rej)=>{
@@ -1669,99 +1864,116 @@ function srcLoad(loader,srcs,rel,ms){
     next();
   });
 }
-const HK_PARTS=['hair_short','hair_tousled','hair_long','hair_ponytail','hair_bun','hair_balding','beard_short','beard_long','hat_cap','hat_beanie','hat_straw','top_tee','top_tunic','top_long','bottom_trousers','bottom_shorts','boots_tall','boots_low','back_pack'];
-const HK_HIDES={
-  top_tee:'skin_torso skin_armUpperL skin_armUpperR',
-  top_tunic:'skin_torso skin_armUpperL skin_armUpperR skin_armLowerL skin_armLowerR',
-  top_long:'skin_torso skin_armUpperL skin_armUpperR skin_armLowerL skin_armLowerR',
-  bottom_trousers:'skin_legUpperL skin_legUpperR skin_legLowerL skin_legLowerR',
-  bottom_shorts:'skin_legUpperL skin_legUpperR',
-  boots_tall:'skin_footL skin_footR',
-  boots_low:'skin_footL skin_footR'
-};
-const HK_ANIMS=['General','MovementBasic','MovementAdvanced','CombatMelee','CombatRanged','Tools','Simulation'];
-const HK_CLIP={ idle:'Idle_A', walk:'Walking_A', sprint:'Running_A', die:'Death_A', 'pick-up':'PickUp', 'interact-right':'Interact',
-  'attack-melee-right':'Melee_Unarmed_Attack_Punch_A', 'attack-kick-right':'Melee_Unarmed_Attack_Kick', 'emote-yes':'Waving', 'emote-no':'Hit_A', crouch:'Crouching', jump:'Jump_Full_Short' };
-const HK_ONCE={ die:1,'pick-up':1,'interact-right':1,'attack-melee-right':1,'attack-kick-right':1,'emote-yes':1, shoot:1, reload:1, jump:1 };
-const humanKit={ready:false,body:null,parts:{},clips:{},done:0,total:1+HK_PARTS.length+HK_ANIMS.length,waiters:[]};
+const HK_VARIANTS=['Suit_Male','Casual_Male','Worker_Male','Casual_Female','Suit_Female','Casual2_Male','Casual2_Female','Casual3_Male','Casual_Bald','Worker_Female','Doctor_Male_Young','Doctor_Female_Young','OldClassy_Male','OldClassy_Female'];
+const HK_CLIP={ idle:'Idle', walk:'Walk', sprint:'Run', die:'Death', 'pick-up':'PickUp', 'interact-right':'PickUp',
+  'attack-melee-right':'Punch', 'attack-kick-right':'SwordSlash', 'emote-yes':'Victory', 'emote-no':'RecieveHit',
+  crouch:'Idle', jump:'Jump', shoot:'Shoot_OneHanded', reload:'Idle', aim:'Shoot_OneHanded' };
+const HK_ONCE={ die:1,'pick-up':1,'interact-right':1,'attack-melee-right':1,'attack-kick-right':1,'emote-yes':1, shoot:1, jump:1 };
+const Q_AIM_T=0.18;               // 举枪静止帧：Shoot_OneHanded 抬枪到位时刻（aim 状态定格在该帧）
+const humanKit={ready:false,body:null,parts:{},clips:{},variants:{},done:0,total:HK_VARIANTS.length,waiters:[]};
 const charKit={get ready(){ return humanKit.ready; }, waiters:humanKit.waiters, protos:[0], clips:[]};
 const animActors=[];
 const corpses=[];
 const shells=[]; let _shellMesh=null;
-const CHAR_SCALE=0.80;            // 模型 2.32 单位高 → 1.86m
-const CHAR_BASE='https://raw.githubusercontent.com/NoLimitNexus/game-models/main/library/';
+const CHAR_SCALE=1.45;            // Quaternius 模型静立约 1.28 单位高 → ×1.45 ≈ 1.86m；加载时按实测身高再校正
+const CHAR_BASE=HK_SRC[2];
 
-function hkFetch(loader,rel){
-  return srcLoad(loader,HK_SRC,rel,6500);
-}
 function loadCharKit(){
   if(typeof GLTFLoader==='undefined') return;
   const loader=new GLTFLoader();
   const finish=()=>{
-    humanKit.ready=!!humanKit.body;
+    if(humanKit.ready) return;
+    humanKit.ready=Object.keys(humanKit.variants).length>0;
     if(humanKit.ready){
       const ws=humanKit.waiters.slice(); humanKit.waiters.length=0;
       ws.forEach(f=>{ try{ f(); }catch(e){ console.warn(e); } });
     }
   };
   const tick=()=>{ humanKit.done++; if(humanKit.done>=humanKit.total) finish(); };
-  hkFetch(loader,'ours/body/Body.glb').then(g=>{
-    humanKit.body=g.scene; humanKit.body.updateMatrixWorld(true); tick();
-  }).catch(e=>{ console.warn('[hk] body',e); tick(); });
-  HK_ANIMS.forEach(nm=>{
-    hkFetch(loader,'animations/Rig_Medium_'+nm+'.glb').then(g=>{
-      g.animations.forEach(c=>{ if(!humanKit.clips[c.name]) humanKit.clips[c.name]=c; });
+  HK_VARIANTS.forEach(nm=>{
+    srcLoad(loader,HK_SRC,nm+'.glb',6500).then(g=>{
+      const scene=g.scene;
+      const v={scene,map:{},scale:CHAR_SCALE,footY:0};
+      g.animations.forEach(c=>{ v.map[c.name]=c; if(!humanKit.clips[c.name]) humanKit.clips[c.name]=c; });
+      // 实测静立（Idle 首帧）蒙皮包围盒 → 统一身高 1.86m + 脚底贴地
+      try{
+        scene.updateMatrixWorld(true);
+        const mx=new THREE.AnimationMixer(scene), idle=v.map['Idle'];
+        if(idle){ mx.clipAction(idle).play(); mx.setTime(0); }
+        scene.updateMatrixWorld(true);
+        let minY=1e9,maxY=-1e9,ok=false;
+        scene.traverse(o=>{
+          if(o.isSkinnedMesh&&o.geometry){
+            try{ if(o.skeleton&&o.skeleton.update) o.skeleton.update(); o.computeBoundingBox&&o.computeBoundingBox(); }catch(e){}
+            const b=o.boundingBox;
+            if(b&&isFinite(b.min.y)&&isFinite(b.max.y)){ ok=true; minY=Math.min(minY,b.min.y); maxY=Math.max(maxY,b.max.y); }
+          }
+        });
+        if(ok&&maxY-minY>0.6){ v.scale=1.86/(maxY-minY); v.footY=-minY; }
+      }catch(e){}
+      humanKit.variants[nm]=v;
+      if(!humanKit.body) humanKit.body=scene;
+      if(Object.keys(humanKit.variants).length>=4) finish();   // 前 4 个到齐即可进场，其余变体后台继续补齐
       tick();
-    }).catch(e=>{ console.warn('[hk] anim',nm,e); tick(); });
-  });
-  HK_PARTS.forEach(id=>{
-    hkFetch(loader,'ours/parts/'+id+'.glb').then(g=>{ humanKit.parts[id]=g.scene; tick(); })
-      .catch(e=>{ console.warn('[hk] part',id,e); tick(); });
+    }).catch(e=>{ console.warn('[hk] variant',nm,e); tick(); });
   });
 }
 
-/* 配色表（键=GLB 内材质名）：skin 皮肤 hair 头发 shirt 上衣 linen 领口袖口 trousers 裤 boots 靴 belt 腰带 hat 帽 hatband 帽带 pack 背包 */
-const HK_SKINS=['#f2c9a3','#e7b38c','#d79a6f','#b97c55','#8f5f3f','#f7d9bd'];
-const HK_HAIRS=['#1a1512','#2b1e16','#3d2a1c','#54331f','#6e5233','#8d8d8d','#141414','#a87a45'];
-const HK_DARKS=['#1f2836','#2a2f3a','#34302c','#1c2a33','#3a2a33','#22303e'];
+/* 配色表（键=GLB 内材质名）：Skin 皮肤 / Hair 头发 / Face 眼白 / Shirt 上衣 / Pants 裤 / Belt 腰带 /
+   Black(Suit 西装外套+西裤) / Details(领带) / Main(白大褂) / Vest(工装背带裤) / Hat 帽 */
+const HK_SKINS=['#f2c9a3','#e7b38c','#d79a6f','#b97c55','#8f5f3f','#f7d9bd','#6d4a33'];
+const HK_HAIRS=['#1a1512','#2b1e16','#3d2a1c','#54331f','#6e5233','#8d8d8d','#141414','#a87a45','#c9c2b8'];
+const Q_MALE=['Suit_Male','Casual_Male','Casual2_Male','Casual3_Male','Worker_Male','Casual_Bald','Doctor_Male_Young','OldClassy_Male'];
+const Q_FEMALE=['Suit_Female','Casual_Female','Casual2_Female','Worker_Female','Doctor_Female_Young','OldClassy_Female'];
+const Q_TOPS=['#c9d3e0','#e3d9c4','#7fa6c9','#b8433f','#3d6b5a','#d6a13c','#5b5f9e','#d07a9a','#2f3a48','#e8e4dc','#8a6f4d','#9ec5c0','#c46a3a','#6fa8dc','#a44a5e'];
+const Q_BOTS=['#1f2836','#2a2f3a','#34302c','#1c2a33','#3a2a33','#22303e','#3b4351','#4a4038','#232a3d','#5a4632'];
+const Q_ACCS=['#c9a24a','#8a8f99','#5c4a2e','#b03a3a','#2e4a6b','#d9d9d9','#e2b54a'];
+const Q_CIV_PALS=16;              // 路人调色板数（变体 × 调色板 → 共享合并网格，控制内存）
 const hkCss=n=>'#'+('000000'+((n>>>0)&0xffffff).toString(16)).slice(-6);
 const hkPick=a=>a[randi(0,a.length-1)];
+function qHash(s){ let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
+function qMkColors(variant,p){
+  const c={Skin:p.skin||hkPick(HK_SKINS), Face:'#f3efe6', Hair:p.hair||hkPick(HK_HAIRS)};
+  if(variant.indexOf('Suit')===0) Object.assign(c,{Black:p.top,Shirt:p.inner||'#e6eaf2',Details:p.accent||'#111318',Belt:p.accent||'#111318'});
+  else if(variant.indexOf('Doctor')===0) Object.assign(c,{Main:p.top,Black:p.inner||'#dde2ea',Brown:p.bottom});
+  else if(variant.indexOf('OldClassy')===0) Object.assign(c,{Shirt:p.top,Pants:p.bottom,Detail:p.accent||p.top,Belt:p.accent||p.bottom,Hat:p.hat||p.bottom});
+  else if(variant.indexOf('Worker')===0) Object.assign(c,{Shirt:p.top,Vest:p.inner||p.top,Pants:p.bottom,Hat:p.hat||p.accent||p.bottom});
+  else Object.assign(c,{Shirt:p.top,Pants:p.bottom,Belt:p.accent||'#c9a24a'});
+  return c;
+}
+function qCivPal(variant,pal){
+  let h=(qHash(variant)+Math.imul((pal|0)+1,2654435761))>>>0;
+  const nx=()=>{ h=(Math.imul(h,1664525)+1013904223)>>>0; return h/4294967296; };
+  const top=Q_TOPS[(nx()*Q_TOPS.length)|0], bottom=Q_BOTS[(nx()*Q_BOTS.length)|0], accent=Q_ACCS[(nx()*Q_ACCS.length)|0];
+  const skin=HK_SKINS[(nx()*6)|0], hair=HK_HAIRS[(nx()*HK_HAIRS.length)|0];
+  const inner=hkCss(new THREE.Color(top).multiplyScalar(variant.indexOf('Suit')===0||variant.indexOf('Doctor')===0?2.2:0.55).getHex());
+  return qMkColors(variant,{top,bottom,accent,skin,hair,inner,hat:accent});
+}
 function hkLook(gear,color,accent){
   const c=color==null?0x3a5a82:(color|0), a=accent==null?0x35f0ff:(accent|0);
-  const L={parts:[],colors:{}};
-  const col=L.colors;
+  const L={colors:{},variant:'Casual_Male',pal:0};
   if(gear==='cop'){
-    L.parts=['hat_cap','top_long','bottom_trousers','boots_tall'];
-    Object.assign(col,{skin:'#e6b088',hair:'#241a14',shirt:'#1b3f7d',linen:'#7ba6e0',trousers:'#14294d',boots:'#0a0f18',belt:'#0d1a30',hat:'#1d4a8c',hatband:'#0e2446'});
+    L.variant=Math.random()<0.72?hkPick(['Suit_Male','Suit_Male','Casual3_Male']):'Suit_Female';
+    L.colors=qMkColors(L.variant,{top:'#16294a',inner:'#a9c4e6',accent:'#0a1830',bottom:'#14233d',skin:hkPick(HK_SKINS),hair:hkPick(HK_HAIRS.slice(0,4))});
   }else if(gear==='swat'){
-    L.parts=['hat_beanie','top_long','bottom_trousers','boots_tall','back_pack'];
-    Object.assign(col,{skin:'#dba67e',hair:'#101010',shirt:'#161b22',linen:'#3e4c5e',trousers:'#10141a',boots:'#080b10',belt:'#0a0d12',hat:'#1b2129',hatband:'#0c1016',pack:'#1e2733'});
+    L.variant=hkPick(['Worker_Male','Casual3_Male','Worker_Female','Casual3_Male']);
+    L.colors=qMkColors(L.variant,{top:'#1c232e',inner:'#0f141b',bottom:'#0c1016',accent:'#06080b',hat:'#0b0f14',skin:hkPick(HK_SKINS),hair:'#111111'});
   }else if(gear==='boss'){
-    L.parts=['hat_straw','beard_short','top_tunic','bottom_trousers','boots_tall'];
-    Object.assign(col,{skin:'#d9a273',hair:'#1d1712',shirt:'#43182a',linen:'#e2b54a',trousers:'#1b1017',boots:'#120a0e',belt:'#e2b54a',hat:'#c9992e',hatband:'#3b2a12'});
+    L.variant='OldClassy_Male';
+    L.colors=qMkColors(L.variant,{top:'#6b1a2c',bottom:'#1a1116',accent:'#e2b54a',hat:'#20131a',skin:'#d9a273',hair:'#c9c2b8'});
   }else if(gear==='gang'){
-    const tops=['top_tee','top_tunic','top_tee','top_long'];
-    L.parts=[hkPick(tops),'bottom_trousers',Math.random()<0.5?'boots_low':'boots_tall'];
-    if(Math.random()<0.65) L.parts.push(hkPick(['hair_tousled','hair_short','hair_ponytail','hat_beanie','hair_bun']));
-    if(Math.random()<0.25) L.parts.push('beard_short');
-    Object.assign(col,{skin:hkPick(HK_SKINS),hair:hkPick(HK_HAIRS),
-      shirt:hkCss(new THREE.Color(0x8c2030).lerp(new THREE.Color(c),0.45).getHex()),
-      linen:'#2a1218',trousers:'#1c222c',boots:'#0f1319',belt:'#5a4326',hat:'#7a1f2c',hatband:'#c9a24a'});
+    L.variant=Math.random()<0.8?hkPick(['Casual_Male','Casual3_Male','Casual2_Male','Worker_Male']):hkPick(['Casual_Female','Worker_Female']);
+    L.colors=qMkColors(L.variant,{top:hkPick(['#5a1622','#1d1d22','#3a1420','#23262b']),bottom:hkPick(['#16181d','#1b1d24','#131519']),accent:'#b01a2a',inner:'#2a1218',skin:hkPick(HK_SKINS),hair:hkPick(HK_HAIRS)});
   }else if(gear==='civ'||gear==='ped'){
-    const hair=hkPick(['hair_short','hair_tousled','hair_long','hair_ponytail','hair_bun','hair_balding','hair_short','hair_tousled']);
-    const top=hkPick(['top_tee','top_tunic','top_long','top_tee','top_tunic']);
-    const longHair=(hair==='hair_long'||hair==='hair_ponytail'||hair==='hair_bun');
-    L.parts=[hair,top,(Math.random()<0.72||longHair)?'bottom_trousers':'bottom_shorts',Math.random()<0.5?'boots_low':'boots_tall'];
-    if(Math.random()<0.18) L.parts.push('back_pack');
-    if(Math.random()<0.12) L.parts.push('beard_short');
-    if(Math.random()<0.10){ L.parts=L.parts.filter(p=>p!=='hair_balding'&&p!=='hair_bun'); L.parts.push('hat_beanie'); }
-    Object.assign(col,{skin:hkPick(HK_SKINS),hair:hkPick(HK_HAIRS),
-      shirt:hkCss(new THREE.Color(c).lerp(new THREE.Color(0xffffff),0.10).getHex()),
-      linen:'#d5dbe4',trousers:hkPick(HK_DARKS),boots:'#14181f',belt:'#5c4a2e',hat:'#2a3442',hatband:'#c9a24a',
-      pack:hkPick(['#2a3340','#40342a','#243a34'])});
-  }else{ // hero / 决斗机器人：主色=外套，辅色=领口袖口
-    L.parts=['hair_short','top_long','bottom_trousers','boots_tall'];
-    Object.assign(col,{skin:'#eab992',hair:'#17151a',shirt:hkCss(c),linen:hkCss(a),trousers:'#1b2330',boots:'#0e1219',belt:'#c9a24a'});
+    L.variant=hkPick(Math.random()<0.5?Q_FEMALE:Q_MALE);
+    L.pal=randi(0,Q_CIV_PALS-1);
+    L.colors=qCivPal(L.variant,L.pal);
+  }else{
+    // hero / 决斗机器人：主色=外套/上衣，辅色=领带/腰带
+    if(c===0x6b2450&&humanKit.variants['Suit_Female']) L.variant='Suit_Female';
+    else if(c===0x35516f&&humanKit.variants['Casual2_Male']) L.variant='Casual2_Male';
+    else L.variant=hkPick(Q_MALE);
+    L.colors=qMkColors(L.variant,{top:hkCss(c),inner:hkCss(new THREE.Color(c).lerp(new THREE.Color(0xffffff),0.55).getHex()),bottom:'#1b2330',accent:hkCss(a),skin:'#eab992',hair:'#17151a',hat:'#1b2330'});
   }
   return L;
 }
@@ -1784,91 +1996,86 @@ function hkBound(mesh){
   if(!g.userData||!g.userData.hkBS){ g.computeBoundingSphere(); if(g.boundingSphere) g.boundingSphere.radius*=1.7; g.userData=g.userData||{}; g.userData.hkBS=1; }
   mesh.frustumCulled=true;
 }
+/* 取模型变体：找不到就回退到第一个可用变体 */
+function qVariant(look){
+  if(look&&look.variant&&humanKit.variants[look.variant]) return {name:look.variant,v:humanKit.variants[look.variant]};
+  const ks=Object.keys(humanKit.variants); if(!ks.length) return null;
+  return {name:ks[0],v:humanKit.variants[ks[0]]};
+}
 function hkMakeActor(look,scale,opts){
   if(!humanKit.ready||!humanKit.body) return null;
   opts=opts||{};
-  const root=skelClone(humanKit.body);
-  const bones=new Map(); let skel=null; const bodyMeshes=[];
+  const qv=qVariant(look); if(!qv) return null;
+  const root=skelClone(qv.v.scene);
+  const bones=new Map(); let skel=null; const meshes=[];
   root.traverse(o=>{
     if(o.isBone) bones.set(o.name,o);
-    if(o.isSkinnedMesh){ o.frustumCulled=true; o.castShadow=false; hkBound(o); bodyMeshes.push(o); if(!skel) skel=o.skeleton; }
+    if(o.isSkinnedMesh){ o.frustumCulled=true; o.castShadow=true; o.receiveShadow=false; hkBound(o); meshes.push(o); if(!skel) skel=o.skeleton; }
   });
-  if(!skel) return null;
+  if(!skel||!meshes.length) return null;
   const mats={};
-  const col=look.colors||{};
+  const col=(look&&look.colors)||{};
   const own=src=>{
     const key=(src&&src.name)||'mat';
     if(!mats[key]){
       const m=src.clone();
       if(col[key]!=null) m.color.set(col[key]);
-      if('metalness' in m){ m.metalness=0.0; m.roughness=0.84; m.envMapIntensity=0.4; }
+      if('metalness' in m){ m.metalness=0.0; m.roughness=key==='Skin'?0.68:(key==='Hair'?0.82:0.78); m.envMapIntensity=0.55; }
       mats[key]=m;
     }
     return mats[key];
   };
-  for(const m of bodyMeshes) m.material=own(m.material);
-  const hide=new Set();
-  for(const id of look.parts){ const hs=HK_HIDES[id]; if(hs) hs.split(' ').forEach(r=>hide.add(r)); }
-  if(hide.size) for(const m of bodyMeshes) if(hide.has(m.name)) m.visible=false;
-  for(const id of look.parts){
-    const g=humanKit.parts[id]; if(!g) continue;
-    g.traverse(o=>{
-      if(!o.isSkinnedMesh||!o.skeleton) return;
-      const bs=o.skeleton.bones.map(b=>bones.get(b.name)||skel.bones[0]);
-      const mesh=new THREE.SkinnedMesh(o.geometry,own(o.material));
-      mesh.name='hk_'+id; hkBound(mesh);
-      mesh.bind(new THREE.Skeleton(bs,o.skeleton.boneInverses),o.bindMatrix);
-      root.add(mesh);
-    });
-  }
+  for(const m of meshes) m.material=own(m.material);
+  root.position.y=qv.v.footY||0;
   const holder=new THREE.Group();
   holder.add(root);
-  const bs=CHAR_SCALE*(scale||1);
+  const bs=(qv.v.scale||CHAR_SCALE)*(scale||1);
   holder.scale.setScalar(bs);
   const blob=new THREE.Mesh(HK_BLOB.geo,HK_BLOB.mat);
   blob.position.set(0,0.02,0.06); blob.renderOrder=1; blob.userData.noPick=true;
   holder.add(blob);
   const ud=holder.userData;
-  ud.kitActor=true; ud.hk=true; ud.baseScale=bs; ud.mats=mats; ud.blob=blob;
-  ud.handR=bones.get('handslotr')||bones.get('handslotR');
-  ud.handL=bones.get('handslotl')||bones.get('handslotL');
-  ud.headBone=bones.get('head');
+  ud.kitActor=true; ud.hk=true; ud.qkit=true; ud.baseScale=bs; ud.mats=mats; ud.blob=blob; ud.variant=qv.name;
+  ud.handR=bones.get('FistR'); ud.handL=bones.get('FistL'); ud.headBone=bones.get('Head');
   ud.mixer=new THREE.AnimationMixer(root);
   ud.acts={}; ud.actsClip={};
-  ud.hkStyle=opts.style||'2H';
+  ud.hkStyle=opts.style||'1H';
   ud.armed=!opts.unarmed;
   ud.isPlayer=!!opts.player;
   ud.curAnim=''; ud.curClip=''; ud.spd=0; ud.dead=false; ud.kick=0; ud.ctrlT=0; ud.ctrl=false;
   ud.lx=0; ud.lz=0;
   hkSetAnim(holder,'idle',0);
+  // 持枪方向：前臂（LowerArm.R → Fist.R）在 Fist.R 局部坐标系里的方向 → 枪口(+Z)对齐该方向，随任何手臂动作摆动
+  try{
+    root.updateMatrixWorld(true);
+    const fist=ud.handR, lower=bones.get('LowerArmR');
+    if(fist&&lower){
+      const pF=new THREE.Vector3().setFromMatrixPosition(fist.matrixWorld);
+      const pL=new THREE.Vector3().setFromMatrixPosition(lower.matrixWorld);
+      const dW=pF.sub(pL).normalize();
+      const qW=new THREE.Quaternion().setFromRotationMatrix(fist.matrixWorld);
+      ud.handDir=dW.applyQuaternion(qW.invert());
+    }
+  }catch(e){}
   animActors.push(holder);
   return holder;
 }
-/* V1.0：路人合并单网格 —— 身体 + 全部换装件合成 1 个 SkinnedMesh（顶点色），
-   每个路人只占 1 次绘制调用，城市里可以同时跑数百名路人而不掉帧 */
+/* V1.0：路人合并单网格 —— 6 个材质分段合成 1 个 SkinnedMesh（顶点色），
+   每个路人只占 1 次绘制调用；同（变体×调色板）共享几何，城市里可同时跑数百名路人而不掉帧 */
 let _hkMergedMat=null;
 function hkMergedMat(){
-  if(!_hkMergedMat) _hkMergedMat=new THREE.MeshStandardMaterial({vertexColors:true,metalness:0,roughness:0.84,envMapIntensity:0.4});
+  if(!_hkMergedMat) _hkMergedMat=new THREE.MeshStandardMaterial({vertexColors:true,metalness:0,roughness:0.8,envMapIntensity:0.5});
   return _hkMergedMat;
 }
-function hkMakeCiv(look,scale){
-  if(!humanKit.ready||!humanKit.body) return null;
-  const root=skelClone(humanKit.body);
-  const bones=new Map(); let skel=null; const bodyMeshes=[];
-  root.traverse(o=>{ if(o.isBone) bones.set(o.name,o); if(o.isSkinnedMesh){ o.frustumCulled=true; bodyMeshes.push(o); if(!skel) skel=o.skeleton; } });
-  if(!skel||!skel.bones.length) return null;
-  const canon=new Map(); skel.bones.forEach((b,i)=>canon.set(b,i));
-  const col=look.colors||{};
-  const hide=new Set();
-  for(const id of look.parts){ const hs=HK_HIDES[id]; if(hs) hs.split(' ').forEach(r=>hide.add(r)); }
+const _qGeoCache={};
+function qMergedGeo(variantName,pal){
+  const key=variantName+'|'+(pal|0);
+  if(_qGeoCache[key]) return _qGeoCache[key];
+  const v=humanKit.variants[variantName]; if(!v) return null;
+  const col=qCivPal(variantName,pal|0);
+  const prot=skelClone(v.scene);
   const list=[];
-  for(const m of bodyMeshes){ if(hide.has(m.name)) continue; list.push({g:m.geometry,mat:m.material,map:null}); }
-  for(const id of look.parts){
-    const g=humanKit.parts[id]; if(!g) continue;
-    g.traverse(o=>{ if(o.isSkinnedMesh&&o.skeleton&&o.geometry&&o.geometry.attributes&&o.geometry.attributes.skinIndex){
-      list.push({g:o.geometry,mat:o.material,map:o.skeleton.bones.map(b=>{ const cb=bones.get(b.name); return (cb&&canon.has(cb))?canon.get(cb):0; })});
-    }});
-  }
+  prot.traverse(o=>{ if(o.isSkinnedMesh&&o.geometry&&o.geometry.attributes&&o.geometry.attributes.skinIndex) list.push({g:o.geometry,mat:o.material}); });
   if(!list.length) return null;
   let vc=0,ic=0;
   for(const it of list){ const a=it.g.attributes; vc+=a.position.count; ic+=it.g.index?it.g.index.count:a.position.count; }
@@ -1877,7 +2084,6 @@ function hkMakeCiv(look,scale){
   let vo=0, io=0;
   for(const it of list){
     const a=it.g.attributes, pos=a.position, nrm=a.normal, si=a.skinIndex, sw=a.skinWeight;
-    if(!si||!sw){ continue; }
     const cnt=pos.count;
     const nm=(it.mat&&it.mat.name)||'';
     if(col[nm]!=null) tmp.set(col[nm]); else if(it.mat&&it.mat.color) tmp.copy(it.mat.color); else tmp.set(0xffffff);
@@ -1886,9 +2092,7 @@ function hkMakeCiv(look,scale){
       if(nrm){ N[o]=nrm.getX(i); N[o+1]=nrm.getY(i); N[o+2]=nrm.getZ(i); } else { N[o+1]=1; }
       C[o]=tmp.r; C[o+1]=tmp.g; C[o+2]=tmp.b;
       const q=(vo+i)*4;
-      const j0=si.getX(i)|0, j1=si.getY(i)|0, j2=si.getZ(i)|0, j3=si.getW(i)|0;
-      if(it.map){ SI[q]=it.map[j0]||0; SI[q+1]=it.map[j1]||0; SI[q+2]=it.map[j2]||0; SI[q+3]=it.map[j3]||0; }
-      else { SI[q]=j0; SI[q+1]=j1; SI[q+2]=j2; SI[q+3]=j3; }
+      SI[q]=si.getX(i)|0; SI[q+1]=si.getY(i)|0; SI[q+2]=si.getZ(i)|0; SI[q+3]=si.getW(i)|0;
       SW[q]=sw.getX(i); SW[q+1]=sw.getY(i); SW[q+2]=sw.getZ(i); SW[q+3]=sw.getW(i);
     }
     if(it.g.index){ const ia=it.g.index; for(let i=0;i<ia.count;i++) IDX[io+i]=ia.getX(i)+vo; io+=ia.count; }
@@ -1903,20 +2107,33 @@ function hkMakeCiv(look,scale){
   mg.setAttribute('skinWeight',new THREE.BufferAttribute(SW,4));
   mg.setAttribute('color',new THREE.BufferAttribute(C,3));
   mg.setIndex(new THREE.BufferAttribute(IDX,1));
+  _qGeoCache[key]=mg;
+  return mg;
+}
+function hkMakeCiv(look,scale){
+  if(!humanKit.ready||!humanKit.body) return null;
+  const qv=qVariant(look); if(!qv) return null;
+  const mg=qMergedGeo(qv.name,(look&&look.pal)||0); if(!mg) return null;
+  const root=skelClone(qv.v.scene);
+  const bones=new Map(); let skel=null; const bodyMeshes=[];
+  root.traverse(o=>{ if(o.isBone) bones.set(o.name,o); if(o.isSkinnedMesh){ o.frustumCulled=true; bodyMeshes.push(o); if(!skel) skel=o.skeleton; } });
+  if(!skel||!skel.bones.length) return null;
   const mesh=new THREE.SkinnedMesh(mg,hkMergedMat());
-  mesh.name='hk_merged'; hkBound(mesh);
+  mesh.name='hk_merged'; hkBound(mesh); mesh.castShadow=false;
   mesh.bind(skel,new THREE.Matrix4());
   for(const m of bodyMeshes){ if(m.parent) m.parent.remove(m); }
   root.add(mesh);
+  root.position.y=qv.v.footY||0;
   const holder=new THREE.Group(); holder.add(root);
-  const bs=CHAR_SCALE*(scale||1);
+  const bs=(qv.v.scale||CHAR_SCALE)*(scale||1);
   holder.scale.setScalar(bs);
   const blob=new THREE.Mesh(HK_BLOB.geo,HK_BLOB.mat);
   blob.position.set(0,0.02,0.06); blob.renderOrder=1; blob.userData.noPick=true;
   holder.add(blob);
   const ud=holder.userData;
-  ud.kitActor=true; ud.hk=true; ud.baseScale=bs; ud.mats={}; ud.blob=blob;
-  ud.handR=bones.get('handslotr'); ud.handL=bones.get('handslotl'); ud.headBone=bones.get('head');
+  ud.kitActor=true; ud.hk=true; ud.qkit=true; ud.baseScale=bs; ud.mats={}; ud.blob=blob; ud.variant=qv.name; ud.pal=look.pal||0;
+  ud.handR=bones.get('FistR'); ud.handL=bones.get('FistL'); ud.headBone=bones.get('Head');
+  ud.skinMesh=mesh;                             // 供 updateActorAnims 动态开关近处路人的实时阴影
   ud.mixer=new THREE.AnimationMixer(root);
   ud.acts={}; ud.actsClip={}; ud.hkStyle='none'; ud.armed=false; ud.isPlayer=false;
   ud.curAnim=''; ud.curClip=''; ud.spd=0; ud.dead=false; ud.kick=0; ud.ctrlT=0; ud.ctrl=false; ud.lx=0; ud.lz=0;
@@ -1925,24 +2142,14 @@ function hkMakeCiv(look,scale){
   return holder;
 }
 function hkClipFor(ud,name){
-  const st=ud.hkStyle||'2H';
-  const hold=ud.armed&&st!=='none'&&!ud.isPlayer;
-  if(name==='aim') return st==='1H'?'Ranged_1H_Aiming':'Ranged_2H_Aiming';
-  if(name==='shoot') return st==='1H'?'Ranged_1H_Shoot':'Ranged_2H_Shoot';
-  if(name==='reload') return st==='1H'?'Ranged_1H_Reload':'Ranged_2H_Reload';
-  if(name==='idle') return hold?(st==='1H'?'Ranged_1H_Aiming':'Ranged_2H_Aiming'):'Idle_A';
-  if(name==='walk') return hold?'Running_HoldingRifle':'Walking_A';
-  if(name==='sprint') return hold?'Running_HoldingRifle':'Running_A';
+  // 新动作包无蹲伏/换弹/双手持枪 → 统一落到最接近的 17 段动作（aim 用 Shoot_OneHanded 抬枪帧定格）
   return HK_CLIP[name]||null;
 }
 function hkAnimSpeed(ud,name){
-  // 步频跟随实际移速（防止“滑步”）：Rig_Medium 步行动作自然速度约 1.6m/s、跑约 4.4m/s
-  if((name==='walk'||name==='sprint')&&ud.armed&&ud.hkStyle!=='none'&&!ud.isPlayer){
-    const v=ud.spd||0;
-    return name==='walk'?clamp(0.55+v/9,0.55,0.95):clamp(0.75+v/11,0.8,1.15);
-  }
-  if(name==='walk') return clamp((ud.spd||0)/1.7,0.65,1.5);
-  if(name==='sprint') return clamp((ud.spd||0)/4.4,0.8,1.35);
+  // 步频跟随实际移速（防止“滑步”）：Walk 循环 1.25s（约 1.6m/s）、Run 循环 0.88s（约 4.3m/s）
+  if(name==='aim') return 0.00001;
+  if(name==='walk') return clamp((ud.spd||0)/1.6,0.6,1.5);
+  if(name==='sprint') return clamp((ud.spd||0)/4.2,0.8,1.4);
   return 1;
 }
 function hkAction(ud,name,clipName){
@@ -1962,6 +2169,7 @@ function hkSetAnim(model,name,fade){
     if(a){
       a.timeScale=hkAnimSpeed(ud,name);
       if(name==='shoot'||name==='attack-kick-right'||name==='attack-melee-right') a.reset().play();   // 连发/连击：单次动作重新起播
+      if(name==='aim'&&a.time>Q_AIM_T+0.02) a.time=Q_AIM_T;
     }
     return;
   }
@@ -1970,12 +2178,15 @@ function hkSetAnim(model,name,fade){
   const f=(fade==null?0.16:fade);
   if(from&&from!==to) from.fadeOut(f);
   to.reset().setEffectiveTimeScale(hkAnimSpeed(ud,name)).setEffectiveWeight(1).fadeIn(f).play();
+  if(name==='aim') to.time=Q_AIM_T;
   ud.curAnim=name; ud.curClip=clipName;
 }
 function hkTint(model,color,accent){
   const ud=model&&model.userData; if(!ud||!ud.mats) return;
-  if(ud.mats.shirt) ud.mats.shirt.color.setHex(color);
-  if(ud.mats.linen&&accent!=null) ud.mats.linen.color.setHex(accent);
+  const main=ud.mats.Black||ud.mats.Shirt||ud.mats.Main;
+  if(main) main.color.setHex(color);
+  const sec=ud.mats.Details||ud.mats.Detail||ud.mats.Belt||ud.mats.Vest;
+  if(sec&&accent!=null) sec.color.setHex(accent);
 }
 function makeKitActorByColor(color,accent,scale,gear){
   if(!humanKit.ready) return null;
@@ -2023,12 +2234,12 @@ function actorDie(model){
   }
   if(ud&&ud.hk){
     ud.dead=true;
-    const clip=humanKit.clips['Death_A'];
+    const clip=humanKit.clips['Death'];
     if(clip){
       const a=ud.mixer.clipAction(clip); a.setLoop(THREE.LoopOnce,1); a.clampWhenFinished=true;
       a.reset().setEffectiveWeight(1).play();
       if(ud.curAnim&&ud.acts[ud.curAnim]) ud.acts[ud.curAnim].fadeOut(0.08);
-      ud.curAnim='die'; ud.curClip='Death_A';
+      ud.curAnim='die'; ud.curClip='Death';
       return true;
     }
   }
@@ -2080,7 +2291,10 @@ function updateActorAnims(dt){
     if(!m.parent){ animActors.splice(i,1); continue; }
     const ud=m.userData; if(!ud.mixer) continue;
     const dx=m.position.x-cx, dz=m.position.z-cz;
-    const near=dx*dx+dz*dz<70*70;
+    const d2=dx*dx+dz*dz;
+    const near=d2<70*70;
+    // V2.0：路人不逐个投影（省开销），只让镜头 16m 内的路人开启实时阴影
+    if(ud.skinMesh){ const cs=d2<256&&m.visible; if(ud.skinMesh.castShadow!==cs) ud.skinMesh.castShadow=cs; }
     if(!near||!m.visible){ ud.lx=m.position.x; ud.lz=m.position.z; continue; }
     if(ud.kick>0) ud.kick=Math.max(0,ud.kick-dt*1.15);
     if(ud.ctrl&&ud.ctrlT>0&&ud.ctrlT<9000){ ud.ctrlT-=dt; if(ud.ctrlT<=0){ const a=ud.acts[ud.curAnim]; if(a) a.fadeOut(0.2); ud.curAnim=''; ud.curClip=''; ud.ctrl=false; } }
@@ -2406,6 +2620,7 @@ function makeKitCar(key,color){
   g.userData.kit=key;
   g.userData.wheelR=m.wheelR||0.37;
   g.userData.kind=m.kind;
+  g.traverse(o=>{ if(o.isMesh){ o.castShadow=true; o.receiveShadow=true; } });   // V2.0：车辆实时投影
   return g;
 }
 function rebuildCarVisual(car){
@@ -2510,15 +2725,16 @@ function attachGun(model,wi){
   if(!g) return;
   const one=(wi===0);
   if(model.userData.hk&&model.userData.handR){
-    // V0.9：枪挂手骨 handslotr，随 Ranged_1H/2H_* 与 Running_HoldingRifle 动作摆动
-    g.position.set(0.0,0.05,0.02);
-    g.rotation.set(HK_GUN_RX,HK_GUN_RY,HK_GUN_RZ);
-    g.scale.setScalar(1.0/(model.userData.baseScale||CHAR_SCALE));
-    model.userData.handR.add(g);
-    model.userData.gun=g; model.userData.gunWi=wi;
-    model.userData.hkStyle=(wi<=1?'1H':'2H');
-    const ca=model.userData.curAnim;
-    if(ca==='idle'||ca==='walk'||ca==='sprint'||ca==='aim'){ model.userData.curClip=''; setActorAnim(model,ca,0.12); }
+    // V2.0：枪挂 Fist.R 手骨，枪口(+Z)对齐前臂方向（LowerArm.R→Fist.R），随 Shoot_OneHanded / Idle / Walk 自然摆动
+    const ud=model.userData, dir=ud.handDir||new THREE.Vector3(0,1,0);
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),dir);
+    g.position.copy(dir).multiplyScalar(0.09);
+    g.scale.setScalar(1.0/(ud.baseScale||CHAR_SCALE));
+    ud.handR.add(g);
+    ud.gun=g; ud.gunWi=wi;
+    ud.hkStyle='1H';
+    const ca=ud.curAnim;
+    if(ca==='idle'||ca==='walk'||ca==='sprint'||ca==='aim'){ ud.curClip=''; setActorAnim(model,ca,0.12); }
     return;
   }
   if(model.userData.kitActor&&model.userData.armR){
@@ -2843,16 +3059,25 @@ function saveCfg(){ try{ localStorage.setItem(CFG_KEY,JSON.stringify(CFG)); }cat
 let settingsOpen=false;
 function applyCfg(){
   FX.on=CFG.quality>0;
-  FX.strength=CFG.bloom*(CFG.quality===1?0.7:1);
-  FX.threshold=CFG.quality===1?0.88:0.85;
+  FX.ssao=CFG.quality>=2;                                  // V2.0：高画质开深度 SSAO
+  FX.levels=CFG.quality>=2?5:3;                            // 泛光 mip 级数
+  FX.strength=CFG.bloom*(CFG.quality===1?0.62:0.84);
+  FX.threshold=CFG.quality===1?0.90:0.85;
   camCtl.lookSens=0.0026*CFG.sens;
-  const dpr=CFG.quality===2?Math.min(window.devicePixelRatio||1,1.6):(CFG.quality===1?1.15:1);
+  const dpr=CFG.quality===2?Math.min((window.devicePixelRatio||1)*1.25,2.0):(CFG.quality===1?1.15:1);
   renderer.setPixelRatio(dpr);
   renderer.setSize(window.innerWidth,window.innerHeight);
-  if(typeof setupFX==='function') setupFX();
+  // V2.0 阴影档位：高=2048 阴影贴图 / 中=1024 / 低=关闭
+  if(typeof moon!=='undefined'&&moon){
+    const on=CFG.quality>=1;
+    moon.castShadow=on;
+    const ms=CFG.quality>=2?2048:1024;
+    if(moon.shadow.mapSize.x!==ms){ moon.shadow.mapSize.set(ms,ms); if(moon.shadow.map){ moon.shadow.map.dispose(); moon.shadow.map=null; } }
+  }
+  if(typeof setupFX==='function') setupFX(CFG.quality);
   if(masterGain) masterGain.gain.value=CFG.vol;
   if(typeof rain!=='undefined'&&rain) rain.visible=CFG.rain===1;
-  if(typeof ambLight!=='undefined'&&ambLight) ambLight.intensity=(CFG.quality===0?4.2:3.6);
+  if(typeof ambLight!=='undefined'&&ambLight) ambLight.intensity=(CFG.quality===0?2.0:1.35);
   camera.fov=CFG.fov; camera.updateProjectionMatrix();
   saveCfg();
 }
@@ -3971,7 +4196,7 @@ function spawnEnemy(x,z,type,tag){
   const t=ENEMY_TYPES[type];
   const model=makeActor(t.color,t.accent,t.scale,type==='gang'?'mask':type);
   const wi=(type==='gang'?0:type==='cop'?1:type==='swat'?3:2);   // V0.9：敌人持枪建模
-  if(model.userData){ model.userData.hkStyle=(wi<=1?'1H':'2H'); if(weaponKitReady) attachGun(model,wi); }
+  if(model.userData){ model.userData.hkStyle='1H'; if(weaponKitReady) attachGun(model,wi); }
   const pos=new THREE.Vector3(x,0,z);
   model.position.copy(pos);
   scene.add(model);
@@ -5735,6 +5960,7 @@ function loop(now){
     else if(muzzleFlash.visible) muzzleFlash.visible=false;
 
     heroLight.position.set(player.pos.x,2.4,player.pos.z);
+    updateShadowFollow();                                   // V2.0：阴影相机跟随玩家（月光投影）
 
     // 弹道 / 血雾
     for(let i=tracers.length-1;i>=0;i--){
@@ -6770,7 +6996,11 @@ window.__STARPORT__={player,state,enemies,MISSIONS,startGame,cars,traffic,civs,p
   MOD,toggleModMenu,modAct,syncModUI,TUT,tutStart,tutSkip,updateTut,drawBigMap,drawMinimap,
   get bigmapOpen(){return bigmapOpen;}, get modOpen(){return modOpen;},
   tryEnterCar,exitCar,playerDamage,damageEnemy,addWanted,switchWeapon,completeStage,spawnPoliceWave,startReload,
-  finishGame:()=>finishGame(),get overlayOn(){return $('overlay').className;}};
+  finishGame:()=>finishGame(),get overlayOn(){return $('overlay').className;},
+  getFX:()=>({ssao:FX.ssao,ao:!!rtAO,depth:!!DEPTH_TEX,down:fxDown.length,dw:fxDown[0].width,dh:fxDown[0].height,bw:rtBase.width,bh:rtBase.height,hdr:Q_HDR,w2:Q_WEBGL2,strength:FX.strength,thr:FX.threshold,levels:FX.levels}),
+  lights:()=>scene.children.filter(c=>c.isLight).map(c=>({t:c.type,cast:c.castShadow,map:c.shadow&&c.shadow.map?1:0,ms:c.shadow?c.shadow.mapSize.x:0,i:+c.intensity.toFixed(2)})),
+  sky:()=>SKY_MAT?1:0,
+  dbgLights:(o)=>{ if(o.amb!=null) ambLight.intensity=o.amb; if(o.hemi!=null) hemi.intensity=o.hemi; if(o.moon!=null) moon.intensity=o.moon; if(o.fill!=null) fill.intensity=o.fill; if(o.dir){ MOON_DIR.set(o.dir[0],o.dir[1],o.dir[2]).normalize(); updateShadowFollow(); } }};
 
 /* ---------------------------- 28. 结局钩子兜底 ---------------------------- */
 const _finish=finishGame;
