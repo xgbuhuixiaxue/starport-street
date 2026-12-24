@@ -138,8 +138,9 @@ starport-street/
 
 ## Windows 桌面版
 
-去 **Releases → v3.0.0** 下载 `星港风云_V3.0_桌面版_win64.zip`（161,253,568 字节，约 154 MB），解压后双击 `星港风云.exe`，免安装、断网可玩（全部模型贴图已内嵌进 `app.asar`）。
+去 **Releases → v3.0.0** 下载 `StarportStreet_V3.0_Desktop_win64.zip`（161,253,568 字节，约 154 MB），解压得到 `星港风云_桌面版_V3.0` 文件夹，双击里面的 `星港风云.exe`，免安装、断网可玩（全部模型贴图已内嵌进 `app.asar`）。
 
+- 同一 Release 里的 `StarportStreet_V3.0_Web.html` 就是单文件网页版（320 KB，需联网加载 CDN 模型），与 `game/index.html` 内容一致。
 - 内置 Chromium（Electron 45），不需要浏览器、不需要联网；窗口 1600×900，`F11` / `Alt+Enter` 全屏。
 - 首次运行若弹出 SmartScreen「已保护你的电脑」：点 **更多信息 → 仍要运行**（个人项目未购买代码签名证书，非病毒）。
 - 只有「三人联机竞技场」的线上对战需要联网（单机 + 2 个人机无需网络）。
