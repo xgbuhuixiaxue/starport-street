@@ -1,0 +1,32 @@
+name: v2-publish
+
+on:
+  push:
+    paths:
+      - '.github/workflows/v2-publish.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch V2.0 assets
+        run: |
+          set -e
+          mkdir -p assets/screenshots /tmp/dl
+          curl -fsSL --retry 3 -o /tmp/dl/game.html "https://aka.doubaocdn.com/s/DvTCqY3Nzs"
+          curl -fsSL --retry 3 -o assets/screenshots/v2-01-street.png "https://aka.doubaocdn.com/s/4NLASyAjRP"
+          curl -fsSL --retry 3 -o assets/screenshots/v2-02-sky.png "https://aka.doubaocdn.com/s/LObgnFu7ze"
+          curl -fsSL --retry 3 -o assets/screenshots/v2-03-aerial.png "https://aka.doubaocdn.com/s/2lfMeG2NgV"
+          echo "800ecd7572826302eff676e5e25e5d2c1fc49c016bf00bb531ddc1b3d50e164b  /tmp/dl/game.html" | sha256sum -c -
+          sz=$(stat -c%s /tmp/dl/game.html); echo "size=$sz"; [ "$sz" -gt 310000 ]
+          cp /tmp/dl/game.html game/index.html
+          cp /tmp/dl/game.html desktop/app/index.html
+          ls -l game/index.html assets/screenshots/ | cat
