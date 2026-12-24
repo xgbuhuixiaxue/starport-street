@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>南洋暗影：星港风云 V1.0 · 可玩原型</title>
+<title>南洋暗影：星港风云 V3.0 · 白昼</title>
 <link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700;900&family=Rajdhani:wght@500;600;700&display=swap">
 <style>
   *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -694,10 +694,12 @@
   "three/addons/":"https://fastly.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
 }}
 </script>
+<script src="./vendor.js"></script>
+<script src="./assets.js"></script>
 <script type="module">
-import * as THREE from 'three';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { clone as skelClone } from 'three/addons/utils/SkeletonUtils.js';
+const THREE = await import(window.__VENDOR__.three);
+const { GLTFLoader } = await import(window.__VENDOR__.gltf);
+const { clone: skelClone } = await import(window.__VENDOR__.skel);
 
 /* V0.9 离线软件包：window.__SP_EMBED__（assets.js）把 CDN 资源重定向到本地内嵌 data URL，联网版自动跳过 */
 function embKey(url){
@@ -764,12 +766,12 @@ try{
   return;
 }
 renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,1.6));
-/* ================= V2.0 渲染管线：HDR + PCF 软阴影 + 深度 SSAO + 5 级 mip 泛光 + 锐化合成 ================= */
+/* ================= V3.0 渲染管线：HDR + PCF 软阴影 + 深度 SSAO + 5 级 mip 泛光 + 锐化合成 ================= */
 renderer.shadowMap.enabled=true;
 renderer.shadowMap.type=THREE.PCFSoftShadowMap;
 const Q_WEBGL2=!!(renderer.capabilities&&renderer.capabilities.isWebGL2);
 const Q_HDR=Q_WEBGL2&&!!(renderer.extensions.has('EXT_color_buffer_float')||renderer.extensions.has('EXT_color_buffer_half_float'));
-const FX={on:true,strength:0.52,threshold:0.80,ssao:true,aoStr:0.60,levels:5,sharp:0.32};
+const FX={on:true,strength:0.52,threshold:0.80,ssao:true,aoStr:0.74,levels:5,sharp:0.32};
 let rtBase=null,rtA=null,rtB=null,rtAO=null,rtAOb=null,fxBW=1,fxBH=1,fxAOW=1,fxAOH=1,DEPTH_TEX=null;
 const fxDown=[],fxUp=[];
 const fxScene=new THREE.Scene();
@@ -871,10 +873,10 @@ const fxMatAOB=new THREE.ShaderMaterial({
   depthTest:false, depthWrite:false
 });
 /* V0.9 电影化合成：ACES Filmic 色调映射 + 青影暖高光分离调色 + 边缘色散 + 暗角 + 胶片颗粒
-   V2.0：叠加 SSAO 环境光遮蔽 + 反锐化掩模（unsharp mask）+ 色散随径向增强 */
+   V3.0：叠加 SSAO 环境光遮蔽 + 反锐化掩模（unsharp mask）+ 色散随径向增强 */
 const fxMatComp=new THREE.ShaderMaterial({
-  uniforms:{tBase:{value:null},tBloom:{value:null},tAO:{value:null},strength:{value:0.38},exposure:{value:1.30},time:{value:0},
-            vig:{value:0.36},sat:{value:1.07},grain:{value:0.026},aoStr:{value:0.60},sharp:{value:0.34},uPx:{value:new THREE.Vector2()}},
+  uniforms:{tBase:{value:null},tBloom:{value:null},tAO:{value:null},strength:{value:0.38},exposure:{value:1.06},time:{value:0},
+            vig:{value:0.36},sat:{value:1.07},grain:{value:0.026},aoStr:{value:0.74},sharp:{value:0.34},uPx:{value:new THREE.Vector2()}},
   vertexShader:FX_VERT,
   fragmentShader:`varying vec2 vUv; uniform sampler2D tBase; uniform sampler2D tBloom; uniform sampler2D tAO; uniform float strength; uniform float exposure;
     uniform float time; uniform float vig; uniform float sat; uniform float grain; uniform float aoStr; uniform float sharp; uniform vec2 uPx;
@@ -1016,7 +1018,7 @@ if('outputColorSpace' in renderer) renderer.outputColorSpace=THREE.SRGBColorSpac
 
 const scene=new THREE.Scene();
 scene.background=new THREE.Color(0x05070f);
-scene.fog=new THREE.Fog(0x0d1a2e,130,1150);
+scene.fog=new THREE.Fog(0xa6c7ec,180,1280);
 
 /* 程序化环境贴图：夜城霓虹反射（给 PBR 材质用） */
 {
@@ -1053,15 +1055,15 @@ window.addEventListener('resize',()=>{
 
 // 灯光：夜间城市
 // V0.9 夜景打光：压一点纯蓝、抬高天空冷白 + 地面暖粉反弹，让角色/车漆的颜色能读出来
-/* V2.0 打光（对比度版本）：压低环境底光、拉高月光主光，让角色与车漆有明暗层次并让投影可读 */
-const ambLight=new THREE.AmbientLight(0x6d7385,1.35); scene.add(ambLight);
-const hemi=new THREE.HemisphereLight(0x93a8e6,0x3a3038,0.68); scene.add(hemi);
-const moon=new THREE.DirectionalLight(0xd8e6ff,2.9); moon.position.set(-380,520,260); scene.add(moon);
-const fill=new THREE.DirectionalLight(0xff86b8,0.32); fill.position.set(320,180,-360); scene.add(fill);
-/* V2.0 实时阴影：月光方向主光投影，正交阴影相机 ±62m 跟随玩家（纹素对齐防闪烁） */
-const MOON_DIR=new THREE.Vector3(-380,520,260).normalize();
+/* V3.0 白昼打光：太阳主光（暖白）+ 天空半球光（蓝顶/暖灰地面反光）+ 冷调补光 */
+const ambLight=new THREE.AmbientLight(0xcfd6e0,1.00); scene.add(ambLight);
+const hemi=new THREE.HemisphereLight(0xc4d8ef,0x8a8378,1.05); scene.add(hemi);
+const moon=new THREE.DirectionalLight(0xfff1d8,3.25); moon.position.set(-190,760,150); scene.add(moon);
+const fill=new THREE.DirectionalLight(0xa8c4ff,0.30); fill.position.set(320,180,-360); scene.add(fill);
+/* V3.0 实时阴影：月光方向主光投影，正交阴影相机 ±62m 跟随玩家（纹素对齐防闪烁） */
+const MOON_DIR=new THREE.Vector3(-190,760,150).normalize();   // V3.0：太阳方向（≈71° 高度角）
 moon.castShadow=true;
-moon.shadow.mapSize.set(2048,2048);
+moon.shadow.mapSize.set(4096,4096);   // V3.0：高画质阴影贴图 4096，边缘更锐
 moon.shadow.camera.left=-62; moon.shadow.camera.right=62; moon.shadow.camera.top=62; moon.shadow.camera.bottom=-62;
 moon.shadow.camera.near=20; moon.shadow.camera.far=420;
 moon.shadow.bias=-0.0006; moon.shadow.normalBias=0.42;
@@ -1084,7 +1086,7 @@ const buildings=[];      // {x0,x1,z0,z1,h,cx,cz,w,d}
 const roadStrips=[];     // 用于小地图
 const neonNodes=[];      // 小地图霓虹标记
 
-const COL_BUILD=[0x2b3a52,0x334461,0x263346,0x3a4a68,0x2f3d55,0x445674];
+const COL_BUILD=[0xc7d0da,0xb4c0cd,0xd6d2c8,0xa9b7c8,0xcdc5b7,0x9db0c5];  // V3.0 白昼：浅混凝土 / 幕墙灰蓝 / 米白
 
 function heightAt(x,z){
   const d=Math.hypot(x,z);
@@ -1093,7 +1095,7 @@ function heightAt(x,z){
 }
 
 // 2.1 地面
-const groundMat=new THREE.MeshLambertMaterial({color:0x161c28});
+const groundMat=new THREE.MeshLambertMaterial({color:0x4c535e});
 const ground=new THREE.Mesh(new THREE.PlaneGeometry(2400,2400),groundMat);
 ground.rotation.x=-Math.PI/2; ground.position.y=-0.02; scene.add(ground);
 
@@ -1188,7 +1190,7 @@ function batchInstances(items,mat,sx){
   batchInstances(pillars,new THREE.MeshLambertMaterial({color:0x4a5f80}),false);
   batchInstances(parapet,new THREE.MeshLambertMaterial({color:0x556d92}),false);
   batchInstances(roofGear,new THREE.MeshLambertMaterial({color:0x2c3a4e}),false);
-  // V2.0：橱窗贴图（窗框 + 三格玻璃 + 暖光渐变）→ 不再是一整块过曝的黄板
+  // V3.0：橱窗贴图（窗框 + 三格玻璃 + 暖光渐变）→ 不再是一整块过曝的黄板
   const shopTex=(()=>{
     const cv=document.createElement('canvas'); cv.width=128; cv.height=64; const cx=cv.getContext('2d');
     cx.fillStyle='#090705'; cx.fillRect(0,0,128,64);
@@ -1271,9 +1273,9 @@ cityMat.onBeforeCompile=(sh)=>{
     'vec3 _wc=mix(vec3(1.0,0.82,0.55),vec3(0.58,0.88,1.0),step(0.93,_h));',
     '_wc=mix(_wc,vec3(1.0,0.95,0.88),step(0.93,_h));',
     'float _amp=0.55+0.5*fract(_h*7.13);',
-    'totalEmissiveRadiance += _wc*_win*_lit*_amp*0.88;',
-    'totalEmissiveRadiance += vec3(0.09,0.16,0.27)*_win*(1.0-_lit)*0.50;',
-    'diffuseColor.rgb *= (1.0-_win*0.52);',
+    'totalEmissiveRadiance += _wc*_win*_lit*_amp*0.05;',
+    'totalEmissiveRadiance += vec3(0.30,0.47,0.70)*_win*0.66;',
+    'diffuseColor.rgb *= (1.0-_win*0.80);',
     'diffuseColor.rgb *= mix(0.42,1.0, smoothstep(0.0,0.16,_f.y));',
     'totalEmissiveRadiance += _wc*_win*_lit*0.12*_isRoof;'
   ].join('\n'));
@@ -1287,13 +1289,13 @@ cityMesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
   bList.forEach((b,i)=>{
     p.set(b.cx,0,b.cz); s.set(b.w,b.h,b.d);
     m.compose(p,q,s); cityMesh.setMatrixAt(i,m);
-    col.setHex(b.color).lerp(new THREE.Color(0x707988),0.28).offsetHSL(rand(-.02,.02),rand(-.05,.05),rand(-.02,.03));
+    col.setHex(b.color).lerp(new THREE.Color(0xd3d9df),0.22).offsetHSL(rand(-.02,.02),rand(-.04,.04),rand(-.03,.02));
     cityMesh.setColorAt(i,col);
   });
   cityMesh.instanceMatrix.needsUpdate=true;
   if(cityMesh.instanceColor) cityMesh.instanceColor.needsUpdate=true;
 }
-cityMesh.castShadow=true; cityMesh.receiveShadow=true;      // V2.0：楼宇实时投影 + 受影
+cityMesh.castShadow=true; cityMesh.receiveShadow=true;      // V3.0：楼宇实时投影 + 受影
 scene.add(cityMesh);
 
 // 2.3 建筑顶部霓虹灯带
@@ -1363,10 +1365,10 @@ scene.add(neonMesh);
 // 2.4 道路 + 中线 + 路灯
 const roadGeo=new THREE.BoxGeometry(BLOCK*GRIDN+ROAD,0.08,ROAD);
 const roadMat=new THREE.MeshPhysicalMaterial({
-  color:0x2b3446, roughness:0.34, metalness:0.36, envMapIntensity:1.5,
+  color:0x4f5765, roughness:0.46, metalness:0.18, envMapIntensity:1.1,
   clearcoat:0.9, clearcoatRoughness:0.18
 });
-/* V2.0 湿沥青：世界坐标噪声 → 积水区（粗糙度→0.06 镜面反霓虹）+ 细颗粒沥青质感 */
+/* V3.0 湿沥青：世界坐标噪声 → 积水区（粗糙度→0.06 镜面反霓虹）+ 细颗粒沥青质感 */
 roadMat.onBeforeCompile=(sh)=>{
   sh.vertexShader='varying vec2 vRXZ;\n'+sh.vertexShader;
   sh.vertexShader=sh.vertexShader.replace('#include <project_vertex>', [
@@ -1383,7 +1385,7 @@ roadMat.onBeforeCompile=(sh)=>{
     'float _p2=_rn2(vRXZ*2.3)*0.5+_rn2(vRXZ*7.1)*0.5;',
     'float _wet=smoothstep(0.50,0.70,_p1);',
     'roughnessFactor=clamp(mix(0.52+_p2*0.36,0.05,_wet),0.04,1.0);',
-    'diffuseColor.rgb*=mix(0.90+_p2*0.34,0.60,_wet);'
+    'diffuseColor.rgb*=mix(0.90+_p2*0.34,0.74,_wet);'
   ].join('\n'));
 };
 const laneGeo=new THREE.BoxGeometry(BLOCK*GRIDN,0.02,0.26);
@@ -1413,12 +1415,12 @@ const lanesZ=new THREE.InstancedMesh(laneGeo,laneMat,GRIDN+1);
     roadStrips.push({x:c,z:0,rot:0},{x:0,z:c,rot:1});
   }
 }
-roadsX.receiveShadow=true; roadsZ.receiveShadow=true;   // V2.0：路面接收阴影
+roadsX.receiveShadow=true; roadsZ.receiveShadow=true;   // V3.0：路面接收阴影
 [roadsX,roadsZ,lanesX,lanesZ].forEach(m=>{m.instanceMatrix.needsUpdate=true;scene.add(m);});
 
 // 2.3a 人行道 / 路缘 / 路灯
 {
-  const walkMat=new THREE.MeshStandardMaterial({color:0x4d5a74,roughness:0.78,metalness:0.08,envMapIntensity:0.6});
+  const walkMat=new THREE.MeshStandardMaterial({color:0xa3acb7,roughness:0.82,metalness:0.05,envMapIntensity:0.7});
   const walkGeo=new THREE.BoxGeometry(BLOCK*GRIDN,0.22,4.4);
   const walks=new THREE.InstancedMesh(walkGeo,walkMat,(GRIDN+1)*4);
   const m=new THREE.Matrix4(),q=new THREE.Quaternion(),e=new THREE.Euler(),sc=new THREE.Vector3(1,1,1),pp=new THREE.Vector3();
@@ -1526,50 +1528,49 @@ roadsX.receiveShadow=true; roadsZ.receiveShadow=true;   // V2.0：路面接收�
   scene.add(mesh);
 }
 
-// 2.5b 天空（V2.0：三层星星闪烁 + 银河带 + 双层流云 + 城市光污染方位渐变）
+// 2.5b 天空（V3.0：白昼蓝天 —— 天穹渐变 + 太阳光晕 + 三层 fbm 积云受光/暗部 + 卷云细节）
 {
-  const skyGeo=new THREE.SphereGeometry(1500,48,28);
+  const skyGeo=new THREE.SphereGeometry(1500,64,36);
   const skyMat=new THREE.ShaderMaterial({
     side:THREE.BackSide, depthWrite:false, fog:false,
     uniforms:{uTime:{value:0}},
     vertexShader:'varying vec3 vP; void main(){ vP=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
     fragmentShader:`varying vec3 vP; uniform float uTime;
       float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
-      float hash3(vec3 p){ return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453); }
       float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
         return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
       float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<5;i++){ v+=a*noise(p); p=p*2.03+vec2(17.1,9.2); a*=0.5; } return v; }
-      float stars(vec3 d,float scale,float th,float t){
-        vec3 g=floor(d*scale); vec3 f=fract(d*scale)-0.5;
-        float r=hash3(g);
-        float tw=0.62+0.38*sin(t*(1.5+r*4.0)+r*60.0);
-        float s=step(th,r)*smoothstep(0.34,0.02,length(f));
-        return s*tw;
-      }
       void main(){
         vec3 d=normalize(vP); float h=d.y;
-        vec3 top=vec3(0.005,0.010,0.030);
-        vec3 mid=vec3(0.024,0.044,0.105);
-        vec3 hor=vec3(0.105,0.085,0.215);
-        vec3 c=mix(mid,top,smoothstep(0.04,0.72,h));
-        c=mix(hor,c,smoothstep(-0.04,0.30,h));
-        float glow=exp(-abs(h)*8.0);
-        float az=atan(d.z,d.x);
-        vec3 poll=mix(vec3(0.20,0.07,0.12),vec3(0.22,0.13,0.05),0.5+0.5*sin(az*2.0+0.7));
-        c+=poll*glow*0.55;
-        if(h>-0.03){
-          float band=1.0-smoothstep(0.0,0.34,abs(dot(d,normalize(vec3(0.55,0.42,0.72)))));
-          float mw=fbm(d.xz*2.6+d.y*3.1);
-          c+=vec3(0.10,0.13,0.22)*band*smoothstep(0.35,0.9,mw)*smoothstep(0.02,0.4,h)*0.85;
-          vec2 uv1=d.xz/(h+0.22);
-          float n1=fbm(uv1*1.20+vec2(3.1+uTime*0.008,7.7));
-          float n2=fbm(uv1*2.4+vec2(-uTime*0.016,1.3));
-          float cl=smoothstep(0.44,0.86,n1)*smoothstep(-0.02,0.30,h);
-          c=mix(c,vec3(0.052,0.066,0.120)+vec3(0.10,0.05,0.10)*glow,cl*0.66);
-          c+=vec3(0.05,0.06,0.09)*smoothstep(0.55,0.9,n2)*cl*0.5;
-          float vis=smoothstep(0.03,0.32,h)*(1.0-cl*0.85);
-          float st=stars(d,190.0,0.9965,uTime)*1.15+stars(d,120.0,0.9982,uTime)*1.7+stars(d,260.0,0.9955,uTime)*0.7;
-          c+=mix(vec3(0.72,0.82,1.0),vec3(1.0,0.86,0.72),step(0.5,hash(floor(d.xz*260.0)+7.0)))*st*vis;
+        /* 天穹：地平线浅蓝白 → 中空天蓝 → 天顶深蓝（线性色，交给 ACES 压亮） */
+        vec3 zen=vec3(0.022,0.115,0.470);
+        vec3 mid=vec3(0.070,0.250,0.700);
+        vec3 hor=vec3(0.360,0.550,0.820);
+        vec3 c=mix(mid,zen,smoothstep(0.05,0.90,h));
+        c=mix(hor,c,smoothstep(-0.02,0.30,h));
+        /* 太阳：与平行光同向 */
+        vec3 sd=normalize(vec3(-0.237,0.949,0.187));
+        float sdot=max(dot(d,sd),0.0);
+        c+=vec3(1.0,0.90,0.70)*pow(sdot,2200.0)*22.0;   // 日面
+        c+=vec3(1.0,0.82,0.55)*pow(sdot,160.0)*0.85;    // 近晕
+        c+=vec3(1.0,0.78,0.52)*pow(sdot,12.0)*0.20;     // 大气散射
+        /* 积云：低空透视投影 + 三层 fbm 塑形 + 顶部受光/底部暗部 */
+        if(h>-0.02){
+          vec2 uv=d.xz/(h+0.17);
+          float n1=fbm(uv*0.55+vec2(uTime*0.0075,3.1));
+          float n2=fbm(uv*1.35+vec2(-uTime*0.014,1.7));
+          float n3=fbm(uv*3.30+vec2(uTime*0.030,9.0));
+          float dens=n1*0.60+n2*0.28+n3*0.12;
+          float cov=smoothstep(0.495,0.60,dens)*smoothstep(-0.01,0.14,h);
+          float thick=smoothstep(0.50,0.82,dens);
+          vec3 clLit=vec3(0.95,0.96,0.98);
+          vec3 clShd=vec3(0.46,0.55,0.70);
+          vec3 cl=mix(clShd,clLit,smoothstep(0.42,0.86,dens)+ (1.0-thick)*0.35);
+          cl+=vec3(1.0,0.88,0.66)*pow(sdot,5.0)*0.35;   // 日照金边
+          c=mix(c,cl,clamp(cov*0.96,0.0,1.0));
+          /* 高空卷云丝 */
+          float ci=smoothstep(0.58,0.82,fbm(vec2(uv.x*0.9+uv.y*2.6, uv.y*0.6-uTime*0.004)));
+          c=mix(c,vec3(0.90,0.93,0.97),ci*smoothstep(0.25,0.6,h)*0.28);
         }
         gl_FragColor=vec4(c,1.0);
       }`
@@ -1580,19 +1581,19 @@ roadsX.receiveShadow=true; roadsZ.receiveShadow=true;   // V2.0：路面接收�
   SKY_MAT=skyMat;
 }
 
-// 2.5c 月亮
+// 2.5c 太阳（V3.0：白天暖白光晕精灵，位置与主光方向一致）
 {
   const mc=document.createElement('canvas'); mc.width=mc.height=256;
   const mg=mc.getContext('2d');
-  const rg=mg.createRadialGradient(128,128,10,128,128,128);
-  rg.addColorStop(0,'rgba(255,255,250,1)');
-  rg.addColorStop(0.12,'rgba(240,246,255,0.98)');
-  rg.addColorStop(0.2,'rgba(180,205,255,0.35)');
-  rg.addColorStop(1,'rgba(120,160,255,0)');
+  const rg=mg.createRadialGradient(128,128,4,128,128,128);
+  rg.addColorStop(0,'rgba(255,253,244,1)');
+  rg.addColorStop(0.10,'rgba(255,246,220,0.98)');
+  rg.addColorStop(0.22,'rgba(255,226,170,0.42)');
+  rg.addColorStop(1,'rgba(255,210,150,0)');
   mg.fillStyle=rg; mg.beginPath(); mg.arc(128,128,128,0,Math.PI*2); mg.fill();
   const tex=new THREE.CanvasTexture(mc);
   const sp=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,transparent:true,depthWrite:false,fog:false,blending:THREE.AdditiveBlending,toneMapped:false}));
-  sp.scale.set(420,420,1); sp.position.set(-520,540,-980);
+  sp.scale.set(560,560,1); sp.position.set(MOON_DIR.x*1150, MOON_DIR.y*1150, MOON_DIR.z*1150);
   scene.add(sp);
 }
 
@@ -1841,7 +1842,7 @@ function vehiclesVsPedestrians(){
 }
 
 /* ---------------------------- 4. 模型工厂 ---------------------------- */
-/* ---- V2.0 人物模型库：Quaternius「Ultimate Animated Character Pack」（CC0 1.0，GLB 转制） ----
+/* ---- V3.0 人物模型库：Quaternius「Ultimate Animated Character Pack」（CC0 1.0，GLB 转制） ----
    来源：github.com/Yametech12/ghostname-3d-assets → models/*.glb（14 个现代服饰角色）
    共用同一 23 骨骼骨架 + 17 段动作（Idle/Walk/Run/Jump/Punch/Shoot_OneHanded/Death/PickUp…），
    运行时按 GLB 材质名（Skin/Shirt/Pants/Belt/Face/Hair…）重设肤色/发色/衣色（原包 baseColor 偏暗） */
@@ -2141,6 +2142,7 @@ function hkMakeCiv(look,scale){
   animActors.push(holder);
   return holder;
 }
+const HK_LOOP={idle:1,walk:1,sprint:1,crouch:1};  // V3.0 循环动作：切换时保持时间相位（不 reset），脚步/手臂衔接更顺
 function hkClipFor(ud,name){
   // 新动作包无蹲伏/换弹/双手持枪 → 统一落到最接近的 17 段动作（aim 用 Shoot_OneHanded 抬枪帧定格）
   return HK_CLIP[name]||null;
@@ -2175,9 +2177,16 @@ function hkSetAnim(model,name,fade){
   }
   const to=hkAction(ud,name,clipName); if(!to) return;
   const from=ud.curAnim?ud.acts[ud.curAnim]:null;
-  const f=(fade==null?0.16:fade);
+  const f=(fade==null?0.24:fade);
   if(from&&from!==to) from.fadeOut(f);
-  to.reset().setEffectiveTimeScale(hkAnimSpeed(ud,name)).setEffectiveWeight(1).fadeIn(f).play();
+  if(HK_LOOP[name]){                       // 循环动作：不 reset，交叉淡入淡出，相位连续
+    to.enabled=true;
+    to.setEffectiveTimeScale(hkAnimSpeed(ud,name));
+    if(!to.isRunning()) to.play();
+    to.setEffectiveWeight(1).fadeIn(f);
+  } else {                                 // 单次动作：reset 从头起播（射击/倒地/跳跃/近战）
+    to.reset().setEffectiveTimeScale(hkAnimSpeed(ud,name)).setEffectiveWeight(1).fadeIn(f).play();
+  }
   if(name==='aim') to.time=Q_AIM_T;
   ud.curAnim=name; ud.curClip=clipName;
 }
@@ -2293,14 +2302,14 @@ function updateActorAnims(dt){
     const dx=m.position.x-cx, dz=m.position.z-cz;
     const d2=dx*dx+dz*dz;
     const near=d2<70*70;
-    // V2.0：路人不逐个投影（省开销），只让镜头 16m 内的路人开启实时阴影
+    // V3.0：路人不逐个投影（省开销），只让镜头 16m 内的路人开启实时阴影
     if(ud.skinMesh){ const cs=d2<256&&m.visible; if(ud.skinMesh.castShadow!==cs) ud.skinMesh.castShadow=cs; }
     if(!near||!m.visible){ ud.lx=m.position.x; ud.lz=m.position.z; continue; }
     if(ud.kick>0) ud.kick=Math.max(0,ud.kick-dt*1.15);
     if(ud.ctrl&&ud.ctrlT>0&&ud.ctrlT<9000){ ud.ctrlT-=dt; if(ud.ctrlT<=0){ const a=ud.acts[ud.curAnim]; if(a) a.fadeOut(0.2); ud.curAnim=''; ud.curClip=''; ud.ctrl=false; } }
     if(!ud.ctrl&&!ud.dead){
       const v=Math.hypot(m.position.x-ud.lx, m.position.z-ud.lz)/Math.max(dt,1e-3);
-      ud.spd=(ud.spd||0)*0.55+v*0.45;
+      ud.spd=(ud.spd||0)*0.72+v*0.28;   // V3.0：速度更平滑，步频不再突跳
       let want = ud.spd>0.55?(ud.spd>3.6?'sprint':'walk'):'idle';
       if(ud.hk&&m===player.model&&!player.inCar&&player.alive){
         if(!player.onGround){ if(ud.curAnim!=='jump'){ ud.ctrl=true; ud.ctrlT=0.58; setActorAnim(m,'jump',0.06); } }
@@ -2308,7 +2317,7 @@ function updateActorAnims(dt){
         else if(player.reloading>0&&ud.spd<=0.55) want='reload';
         else if(player.crouching&&ud.spd<=2.2) want='crouch';
       }
-      setActorAnim(m, want, want==='idle'?0.22:0.16);
+      setActorAnim(m, want, want==='idle'?0.26:0.20);
     }
     ud.lx=m.position.x; ud.lz=m.position.z;
     ud.mixer.update(dt);
@@ -2609,9 +2618,10 @@ function makeKitCar(key,color){
       }
       o.material=o.material.clone();
       o.material.color.copy(tint);
-      o.material.roughness=0.40; o.material.metalness=0.30;
-      o.material.envMapIntensity=1.35;
-      o.material.emissive=new THREE.Color(color).multiplyScalar(0.05);
+      o.material.roughness=0.26; o.material.metalness=0.46;   // V3.0 车漆：更镜面，白天有天空/楼宇反射
+      o.material.envMapIntensity=1.55;
+      o.material.emissive=new THREE.Color(color).multiplyScalar(0.03);
+      if(!o.material.transparent && 'clearcoat' in o.material){ o.material.clearcoat=0.95; o.material.clearcoatRoughness=0.14; }
     });
   }
   const g=new THREE.Group();
@@ -2620,7 +2630,7 @@ function makeKitCar(key,color){
   g.userData.kit=key;
   g.userData.wheelR=m.wheelR||0.37;
   g.userData.kind=m.kind;
-  g.traverse(o=>{ if(o.isMesh){ o.castShadow=true; o.receiveShadow=true; } });   // V2.0：车辆实时投影
+  g.traverse(o=>{ if(o.isMesh){ o.castShadow=true; o.receiveShadow=true; } });   // V3.0：车辆实时投影
   return g;
 }
 function rebuildCarVisual(car){
@@ -2725,7 +2735,7 @@ function attachGun(model,wi){
   if(!g) return;
   const one=(wi===0);
   if(model.userData.hk&&model.userData.handR){
-    // V2.0：枪挂 Fist.R 手骨，枪口(+Z)对齐前臂方向（LowerArm.R→Fist.R），随 Shoot_OneHanded / Idle / Walk 自然摆动
+    // V3.0：枪挂 Fist.R 手骨，枪口(+Z)对齐前臂方向（LowerArm.R→Fist.R），随 Shoot_OneHanded / Idle / Walk 自然摆动
     const ud=model.userData, dir=ud.handDir||new THREE.Vector3(0,1,0);
     g.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),dir);
     g.position.copy(dir).multiplyScalar(0.09);
@@ -2960,7 +2970,12 @@ const WEAPONS=[
   {id:'sniper', name:'MR-700 精确步枪',dmg:190,rate:1.05,mag:5,  reserve:35,  spread:0.0016,kick:0.80, reload:2.55, range:280, auto:false, scope:true,
     falloff:[200,280,0.82], head:2.5, bloom:0.0, bloomMax:0.02, kit:'sniper', seed:5.1},
   {id:'rpg',    name:'RPG-7 火箭筒',  dmg:260,rate:1.75,mag:1,  reserve:6,   spread:0.005, kick:1.05, reload:3.00, range:420, auto:false, rocket:true,
-    kit:'rocketlauncher', seed:4.2}
+    kit:'rocketlauncher', seed:4.2},
+  /* V3.0 新增：D50 手炮（重单发手枪，爆头收益高）+ M249 轻机枪（100 发弹链压制） */
+  {id:'deagle', name:'D50 手炮',     dmg:82, rate:0.36, mag:7,  reserve:70,  spread:0.006, kick:0.54, reload:1.90, range:95,  auto:false,
+    falloff:[32,85,0.74], head:2.6, bloom:0.0080, bloomMax:0.042, kit:'pistol', seed:6.3},
+  {id:'lmg',    name:'M249 轻机枪',  dmg:23, rate:0.060,mag:100,reserve:300, spread:0.030, kick:0.17, reload:3.60, range:150, auto:true,
+    falloff:[42,125,0.66], head:1.9, bloom:0.0034, bloomMax:0.070, kit:'machinegun', seed:7.7}
 ];
 const player={
   hero:'chen',
@@ -3059,25 +3074,26 @@ function saveCfg(){ try{ localStorage.setItem(CFG_KEY,JSON.stringify(CFG)); }cat
 let settingsOpen=false;
 function applyCfg(){
   FX.on=CFG.quality>0;
-  FX.ssao=CFG.quality>=2;                                  // V2.0：高画质开深度 SSAO
+  FX.ssao=CFG.quality>=2;                                  // V3.0：高画质开深度 SSAO
   FX.levels=CFG.quality>=2?5:3;                            // 泛光 mip 级数
-  FX.strength=CFG.bloom*(CFG.quality===1?0.62:0.84);
-  FX.threshold=CFG.quality===1?0.90:0.85;
+  FX.strength=CFG.bloom*(CFG.quality===1?0.42:0.58);
+  FX.threshold=CFG.quality===1?0.95:0.92;
   camCtl.lookSens=0.0026*CFG.sens;
   const dpr=CFG.quality===2?Math.min((window.devicePixelRatio||1)*1.25,2.0):(CFG.quality===1?1.15:1);
   renderer.setPixelRatio(dpr);
   renderer.setSize(window.innerWidth,window.innerHeight);
-  // V2.0 阴影档位：高=2048 阴影贴图 / 中=1024 / 低=关闭
+  if(typeof DYN!=='undefined'&&DYN){ DYN.scale=1; DYN.acc=0; DYN.n=0; }
+  // V3.0 阴影档位：高=2048 阴影贴图 / 中=1024 / 低=关闭
   if(typeof moon!=='undefined'&&moon){
     const on=CFG.quality>=1;
     moon.castShadow=on;
-    const ms=CFG.quality>=2?2048:1024;
+    const ms=CFG.quality>=2?4096:1024;
     if(moon.shadow.mapSize.x!==ms){ moon.shadow.mapSize.set(ms,ms); if(moon.shadow.map){ moon.shadow.map.dispose(); moon.shadow.map=null; } }
   }
   if(typeof setupFX==='function') setupFX(CFG.quality);
   if(masterGain) masterGain.gain.value=CFG.vol;
   if(typeof rain!=='undefined'&&rain) rain.visible=CFG.rain===1;
-  if(typeof ambLight!=='undefined'&&ambLight) ambLight.intensity=(CFG.quality===0?2.0:1.35);
+  if(typeof ambLight!=='undefined'&&ambLight) ambLight.intensity=(CFG.quality===0?1.6:1.02);
   camera.fov=CFG.fov; camera.updateProjectionMatrix();
   saveCfg();
 }
@@ -4367,7 +4383,7 @@ function spawnCivilians(n){
 }
 /* V1.0：路人“续流”——走得太远（>CIV_RELEASE）的路人被送回玩家附近 75~160m 的街边，
    于是无论你走到城市哪个角落，身边都有满满的行人 */
-const CIV_TOTAL=300, CIV_RELEASE=175, CIV_VIS=125;
+const CIV_TOTAL=400, CIV_RELEASE=230, CIV_VIS=150;   // V3.0：路人 300→400
 function recycleCiv(c){
   const a=rand(0,TAU), r=rand(14,118);
   const p=freeSpot(player.pos.x+Math.cos(a)*r, player.pos.z+Math.sin(a)*r, 12);
@@ -5923,11 +5939,21 @@ function modAct(act){
   if(mb) mb.addEventListener('click',()=>toggleModMenu());
 }
 
+var DYN={scale:1,acc:0,n:0};        // V3.0 动态分辨率：帧耗超标就自动降内部渲染分辨率，空闲时再抬回
 function loop(now){
   requestAnimationFrame(loop);
   const rawDt=Math.min(0.05,(now-lastT)/1000);
   lastT=now;
   const dt=MOD.slow?rawDt*0.4:rawDt;
+  if(state.started&&!state.paused&&CFG.quality>=1&&DYN){
+    DYN.acc+=rawDt; DYN.n++;
+    if(DYN.n>=45){
+      const avg=DYN.acc/DYN.n; DYN.acc=0; DYN.n=0;
+      const baseDpr=CFG.quality===2?Math.min((window.devicePixelRatio||1)*1.25,2.0):1.15;
+      if(avg>0.024&&DYN.scale>0.60){ DYN.scale=Math.max(0.60,DYN.scale*0.88); renderer.setPixelRatio(baseDpr*DYN.scale); renderer.setSize(window.innerWidth,window.innerHeight); }
+      else if(avg<0.0175&&DYN.scale<1){ DYN.scale=Math.min(1,DYN.scale*1.07); if(DYN.scale>0.97) DYN.scale=1; renderer.setPixelRatio(baseDpr*DYN.scale); renderer.setSize(window.innerWidth,window.innerHeight); }
+    }
+  }
 
   if(state.started){
     updateTut(rawDt);
@@ -5960,7 +5986,7 @@ function loop(now){
     else if(muzzleFlash.visible) muzzleFlash.visible=false;
 
     heroLight.position.set(player.pos.x,2.4,player.pos.z);
-    updateShadowFollow();                                   // V2.0：阴影相机跟随玩家（月光投影）
+    updateShadowFollow();                                   // V3.0：阴影相机跟随玩家（月光投影）
 
     // 弹道 / 血雾
     for(let i=tracers.length-1;i>=0;i--){

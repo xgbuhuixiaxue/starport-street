@@ -1,8 +1,8 @@
-// 南洋暗影：星港风云 V1.0 —— Electron 桌面版主进程
+// 南洋暗影：星港风云 V3.0 白昼版 —— Electron 桌面版主进程
 const { app, BrowserWindow, Menu, shell } = require('electron');
 const path = require('path');
 
-const APP_TITLE = '南洋暗影：星港风云 V1.0';
+const APP_TITLE = '南洋暗影：星港风云 V3.0 · 白昼';
 let win = null;
 
 const gotLock = app.requestSingleInstanceLock();
