@@ -1,0 +1,38 @@
+name: rel-polish
+on:
+  push:
+    paths:
+      - '.github/workflows/rel-polish.yml'
+permissions:
+  contents: write
+jobs:
+  polish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rename v3.0.0 assets and refresh notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/releases/tags/v3.0.0" --jq '.assets[] | "\(.id)\t\(.name)"' > /tmp/assets.tsv
+          cat /tmp/assets.tsv
+          zipid=$(awk -F'\t' '$2 ~ /\.zip$/ {print $1}' /tmp/assets.tsv | head -1)
+          htmlid=$(awk -F'\t' '$2 ~ /\.html$/ {print $1}' /tmp/assets.tsv | head -1)
+          gh api --method PATCH "repos/${{ github.repository }}/releases/assets/$zipid" -f name="StarportStreet_V3.0_Desktop_win64.zip" --jq '.name'
+          gh api --method PATCH "repos/${{ github.repository }}/releases/assets/$htmlid" -f name="StarportStreet_V3.0_Web.html" --jq '.name'
+          cat > /tmp/notes.md <<'EOF'
+          ## 南洋暗影：星港风云 V3.0 白昼次世代版
+
+          - 白昼开放世界：程序化蓝天白云天空 + 太阳光晕 + 暖白太阳主光 + 4096² PCFSoft 实时阴影
+          - 渲染管线：HDR → 深度 SSAO(0.74) → 5 级 Bloom → ACES + 反锐化 + 色散 + 暗角 + 颗粒 + 动态分辨率
+          - 400 名骨骼真人物路人（Quaternius 14 套变体）+ 140 辆车（92 车流）
+          - 动作衔接修复：走 / 跑 / 待机 / 蹲伏 循环动作保持脚步相位连续
+          - 8 把武器：M9 / MP7 / S12 / AK-12 / MR-700 / RPG-7 / D50 手炮 / M249 轻机枪
+          - 车辆清漆车漆（clearcoat 0.95）
+
+          ### 附件
+          - StarportStreet_V3.0_Desktop_win64.zip（约 154 MB）：Windows 桌面版，解压得到「星港风云_桌面版_V3.0」文件夹，双击 星港风云.exe 即玩，断网可玩（Electron 45 内置，模型贴图全部内嵌）
+          - StarportStreet_V3.0_Web.html（320 KB）：单文件网页版，需联网加载 CDN 模型
+          EOF
+          gh release edit v3.0.0 --notes-file /tmp/notes.md
+          gh release view v3.0.0 --json name,assets --jq '.name, (.assets[] | "\(.name) \(.size) \(.digest)")'
